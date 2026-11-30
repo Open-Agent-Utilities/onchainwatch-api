@@ -1,6 +1,6 @@
 {
  "name": "onchain-watch",
- "description": "Crypto market monitoring + DeFi TVL + stablecoin depeg detection + gas prices + threshold watchlist alerts. Free tier 50 calls/mo no card. MCP manifest for trading agents.",
+ "description": "Crypto prices, DeFi TVL, gas, threshold watches + DepegGuard stablecoin peg monitoring. Free tier, MCP-ready.",
  "server": {
   "transport": "http",
   "base_url": "https://digital-asset-mart.org",
@@ -59,6 +59,32 @@
     "threshold": 2500
    },
    "description": "Set price threshold alert"
+  },
+  {
+   "name": "ocw_depegs_live",
+   "method": "GET",
+   "path": "/v1/depegs/live",
+   "description": "Live stablecoin peg health (USDT/USDC/DAI/FRAX/USDe/FDUSD/PYUSD)"
+  },
+  {
+   "name": "ocw_depeg_watch",
+   "method": "POST",
+   "path": "/v1/depegs/watches",
+   "params": {
+    "email": "you@x.com",
+    "symbol": "USDE",
+    "max_deviation_pct": 0.5
+   },
+   "description": "Set a stablecoin depeg alert threshold"
+  },
+  {
+   "name": "ocw_depeg_feed",
+   "method": "GET",
+   "path": "/v1/depegs/feed",
+   "params": {
+    "email": "you@x.com"
+   },
+   "description": "Personalized depeg alert feed + history"
   }
  ],
  "tiers": {

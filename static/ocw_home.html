@@ -72,6 +72,14 @@ POST /v1/watches/check?email=trader@example.com
 <a class="btn" href="#" onclick="buy('desk');return false">Choose Desk</a></div>
 </div>
 
+<h2>🪙 DepegGuard — stablecoin peg monitoring</h2>
+<p>Live peg health for USDT/USDC/DAI/FRAX/USDe/FDUSD/PYUSD. Set a deviation budget (e.g. <code>USDE within 0.5% of $1</code>) and pull a personalized alert feed. Included in all paid tiers.</p>
+<table>
+<tr><th>Endpoint</th><th>What it does</th></tr>
+<tr><td><code>GET /v1/depegs/live</code></td><td>Current peg health of 7 major stablecoins</td></tr>
+<tr><td><code>POST /v1/depegs/watches</code></td><td><code>{"email":"…","symbol":"USDE","max_deviation_pct":0.5}</code></td></tr>
+<tr><td><code>GET /v1/depegs/feed?email=…</code></td><td>Your triggered depeg alerts + live board</td></tr>
+</table>
 <h2>Built for agents</h2>
 <p>MCP manifest at <code>/.well-known/mcp-manifest.json</code>. Trading agents set watchlists, poll prices, check gas, and react to depegs — all programmatically, all machine-readable.</p>
 

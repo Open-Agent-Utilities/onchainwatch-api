@@ -144,6 +144,26 @@ def eth_gas() -> dict:
             "block": int(blk, 16)}
 
 
+def depeg_status(stable_ids: list[str] | None = None) -> dict:
+    """Live peg health of major stablecoins (target $1.00) via CoinGecko."""
+    IDS = stable_ids or ["tether", "usd-coin", "dai", "frax", "ethena-usde", "first-digital-usd", "paypal-usd"]
+    raw = _cg_get("/simple/price", {"ids": ",".join(IDS), "vs_currencies": "usd"})
+    NAMES = {"tether": "USDT", "usd-coin": "USDC", "dai": "DAI", "frax": "FRAX",
+             "ethena-usde": "USDe", "first-digital-usd": "FDUSD", "paypal-usd": "PYUSD"}
+    out = []
+    for cid, v in raw.items():
+        px = v.get("usd")
+        if px is None: continue
+        dev = (px - 1.0) * 100.0
+        out.append({"symbol": NAMES.get(cid, cid), "coin_id": cid, "price": px,
+                    "deviation_pct": round(dev, 3),
+                    "direction": "above_peg" if dev > 0 else "below_peg" if dev < 0 else "at_peg",
+                    "healthy": abs(dev) < 1.0})
+    return {"assessed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "stables": sorted(out, key=lambda x: -abs(x["deviation_pct"])),
+            "unhealthy_count": sum(1 for x in out if not x["healthy"])}
+
+
 # ---- DB / metering --------------------------------------------------------
 def _conn():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
@@ -164,6 +184,10 @@ def migrate():
         CREATE TABLE IF NOT EXISTS watches(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT,
             symbol TEXT, condition_op TEXT, threshold REAL, created_utc TEXT, active INT DEFAULT 1,
             last_triggered_utc TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS depeg_watches(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT,
+            symbol TEXT, max_dev_pct REAL DEFAULT 1.0, created_utc TEXT, active INT DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS depeg_alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT,
+            symbol TEXT, price REAL, dev_pct REAL, direction TEXT, created_utc TEXT);
         CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY AUTOINCREMENT, created_utc TEXT,
             source TEXT, external_id TEXT, tier TEXT, email TEXT, payload_json TEXT DEFAULT '{}');
         """)
@@ -410,6 +434,61 @@ async def admin_stats(creds: HTTPBasicCredentials | None = Depends(HTTPBasic(aut
         return ok({"paid": c.execute("SELECT COUNT(*) c FROM invoices WHERE source='stripe'").fetchone()["c"],
                    "active_keys": c.execute("SELECT COUNT(*) c FROM api_keys WHERE active=1").fetchone()["c"],
                    "active_watches": c.execute("SELECT COUNT(*) c FROM watches WHERE active=1").fetchone()["c"]})
+
+
+# ---- DepegGuard (stablecoin depeg alerts) ---------------------------------
+@app.get("/v1/depegs/live")
+async def depegs_live(request: Request, authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    data = await cached("depegs:live", 300, lambda: asyncio.to_thread(depeg_status))
+    return ok(data, source="CoinGecko")
+
+@app.post("/v1/depegs/watches")
+async def depegs_watch_add(request: Request, authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    body = await request.json()
+    email = (body.get("email") or "").strip().lower()
+    symbol = (body.get("symbol") or "").upper()
+    max_dev = float(body.get("max_deviation_pct", 1.0))
+    if not email or not symbol: raise HTTPException(400, detail={"error": "need email + symbol"})
+    NAMES = {v: v for v in ("USDT","USDC","DAI","FRAX","USDE","FDUSD","PYUSD")}
+    if symbol not in NAMES: raise HTTPException(400, detail={"error": "unknown_symbol", "valid": list(NAMES)})
+    with conn() as c:
+        c.execute("INSERT INTO depeg_watches(email,symbol,max_dev_pct,created_utc) VALUES(?,?,?,datetime('now'))",
+                  (email, symbol, max_dev))
+    return ok({"depeg_watch_added": True, "email": email, "symbol": symbol, "max_deviation_pct": max_dev})
+
+@app.get("/v1/depegs/feed")
+async def depegs_feed(request: Request, email: str, authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    em = email.strip().lower()
+    # evaluate watches now, persist triggered, return merged feed
+    live = await cached("depegs:live", 300, lambda: asyncio.to_thread(depeg_status))
+    px = {x["symbol"]: x for x in live["stables"]}
+    with conn() as c:
+        ws = c.execute("SELECT * FROM depeg_watches WHERE email=? AND active=1", (em,)).fetchall()
+        triggered_new = []
+        for w in ws:
+            cur = px.get(w["symbol"])
+            if not cur: continue
+            if abs(cur["deviation_pct"]) >= w["max_dev_pct"]:
+                c.execute("""INSERT INTO depeg_alerts(email,symbol,price,dev_pct,direction,created_utc)
+                             VALUES(?,?,?,?,?,datetime('now'))""",
+                          (em, w["symbol"], cur["price"], cur["deviation_pct"], cur["direction"]))
+                triggered_new.append({"symbol": w["symbol"], "price": cur["price"],
+                                      "deviation_pct": cur["deviation_pct"], "direction": cur["direction"]})
+        history = [dict(r) for r in c.execute(
+            "SELECT symbol,price,dev_pct,direction,created_utc FROM depeg_alerts WHERE email=? ORDER BY id DESC LIMIT 25",
+            (em,)).fetchall()]
+    seen_now = {t["symbol"] for t in triggered_new}
+    return ok({"email": em, "watches_evaluated": len(ws), "triggered_now": triggered_new,
+               "history": history,
+               "live": live["stables"],
+               "unhealthy_count": live["unhealthy_count"]})
+
+@app.get("/bundle", response_class=HTMLResponse, include_in_schema=False)
+def bundle_page(): return (STATIC / "bundle.html").read_text()
+
 
 # ---- landing pages --------------------------------------------------------
 STATIC = BASE_DIR / "static"
