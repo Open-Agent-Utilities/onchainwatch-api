@@ -165,6 +165,9 @@ def depeg_status(stable_ids: list[str] | None = None) -> dict:
 
 
 # ---- DB / metering --------------------------------------------------------
+
+
+
 def _conn():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(DB_PATH, timeout=30); c.row_factory = sqlite3.Row
@@ -173,6 +176,8 @@ _LOCK = threading.Lock()
 
 conn = _conn  # alias
 
+
+conn = _conn  # compat alias (self-serve IP guard)
 
 def migrate():
     with _conn() as c:
