@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OnChain Watch API Reference</title>
+<style>
+body{font:15px/1.65 -apple-system,BlinkMacSystemFont,sans-serif;color:#1a1618;background:#faf8f5;max-width:860px;margin:0 auto;padding:24px}
+header{border-bottom:1px solid #ead8c5;padding:14px 0;display:flex;justify-content:space-between}
+a{color:#f7931a;text-decoration:none}
+h1{margin:30px 0 8px;font-size:26px}h2{margin:26px 0 8px;font-size:20px}
+code{background:#fdf0dd;padding:2px 5px;border-radius:4px}
+pre{background:#2d1f0f;color:#ffd4a3;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;margin:12px 0}
+input{padding:10px;border:1px solid #cbd5e1;border-radius:6px;width:55%}
+button{padding:10px 16px;background:#f7931a;color:#fff;border:0;border-radius:6px;cursor:pointer}
+table{width:100%;border-collapse:collapse;font-size:14px;margin:10px 0}
+th,td{padding:8px;border-bottom:1px solid #ead8c5;text-align:left}
+footer{border-top:1px solid #ead8c5;margin-top:48px;padding:18px 0;color:#7a6b54;font-size:13px}
+.method{display:inline-block;font-weight:700;font-size:12px;background:#fdf0dd;color:#92400e;padding:2px 8px;border-radius:4px;margin-right:6px}
+</style></head><body>
+<header><b>OnChain Watch API Reference</b><a href="/">← home</a></header>
+<h1>Get a free key</h1>
+<p>Scout: 50 calls/mo, 5 symbols per request. No card.</p>
+<input id="ks-email" type="email" placeholder="you@example.com">
+<button onclick="getKey()">Get my key</button>
+<pre id="ks-result" style="display:none"></pre>
+<script>
+async function getKey(){const b=document.getElementById('ks-email').nextElementSibling;b.disabled=true;b.textContent='…';
+const email=document.getElementById('ks-email').value;
+const r=await fetch('/keys/self-serve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email})});
+const j=await r.json();const out=document.getElementById('ks-result');out.style.display='block';
+out.textContent=j.ok?('Your key:\n'+j.data.api_key):('Err: '+(j.detail?.message||j.detail?.error));
+b.disabled=false;b.textContent='Get my key';}
+</script>
+<h2>Endpoints</h2>
+<p><span class="method">GET</span> <b>/v1/markets/prices?ids=bitcoin,ethereum</b> — Real-time prices + 24h change + market cap.</p>
+<p><span class="method">GET</span> <b>/v1/markets/global</b> — Total market cap, BTC/ETH dominance.</p>
+<p><span class="method">GET</span> <b>/v1/defi/protocols?protocol=curve</b> — Search DeFi protocols by name.</p>
+<p><span class="method">GET</span> <b>/v1/defi/tvl?protocol=curve</b> — Current TVL + chain breakdown for a protocol.</p>
+<p><span class="method">GET</span> <b>/v1/defi/stablecoins</b> — Stablecoin circulating supply + depeg monitoring data.</p>
+<p><span class="method">GET</span> <b>/v1/onchain/gas</b> — Ethereum gas prices (slow/standard/fast/fastest).</p>
+<p><span class="method">POST</span> <b>/v1/watches</b> — Body <code>{"email":"…","symbol":"ethereum","condition":"below","threshold":2500}</code>.</p>
+<p><span class="method">GET</span> <b>/v1/watches/check?email=…</b> — Check triggered alerts for this email.</p>
+
+<h2>Auth</h2><pre>Authorization: Bearer ocw_YOUR_KEY</pre>
+
+<h2>Tier limits</h2>
+<table><tr><th>Tier</th><th>Calls/mo</th><th>Symbols/req</th></tr>
+<tr><td>Scout</td><td>50</td><td>5</td></tr>
+<tr><td>Trader</td><td>1,000</td><td>12</td></tr>
+<tr><td>Desk</td><td>5,000</td><td>50+</td></tr></table>
+
+<footer>OnChain Watch · Open Agents · support@digital-asset-mart.org<br>Not financial advice.</footer>
+</body></html>

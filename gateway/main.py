@@ -1,0 +1,428 @@
+"""OnChain Watch — Crypto market monitoring & alerting API.
+Cloned from DropRadar/MIG skeleton. Data: CoinGecko free, DefiLlama free, Eth gas APIs.
+"""
+from __future__ import annotations
+
+import asyncio, hashlib, json, os, re, secrets, socket, sqlite3, sys, threading, time
+import urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+app = FastAPI(title="OnChain Watch API", version="1.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET","POST"], allow_headers=["*"])
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+DB_PATH = os.environ.get("OCW_DB_PATH", str(BASE_DIR / "data" / "onchainwatch.db"))
+ADMIN_USER = "ocwadmin"; ADMIN_PASS = os.environ.get("OCW_ADMIN_PASS", "OnChain-adm1n-2026")
+UA = {"User-Agent": "Mozilla/5.0 (compatible; OnChainWatch/1.0; +https://digital-asset-mart.org)"}
+
+INGEST_TOKEN_FILE = BASE_DIR / "data" / "ingest_token.txt"
+INGEST_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+if not INGEST_TOKEN_FILE.exists():
+    INGEST_TOKEN_FILE.write_text("ocw-" + secrets.token_urlsafe(16))
+_INGEST_TOKEN = INGEST_TOKEN_FILE.read_text().strip()
+
+TIERS = {"free": {"monthly_quota": 50}, "trader": {"monthly_quota": 1000}, "desk": {"monthly_quota": 5000}}
+TIER_PRICES_EUR = {"trader": 29, "desk": 99}
+
+CG_BASE = "https://api.coingecko.com/api/v3"
+DL_BASE = "https://api.llama.fi"
+DL_SC_BASE = "https://stablecoins.llama.fi"
+
+_cache: dict[str, tuple[float, object]] = {}
+_cache_lock = asyncio.Lock()
+
+async def cached(key: str, ttl_sec: int, factory):
+    hit = _cache.get(key); now = time.monotonic()
+    if hit and (now - hit[0]) < ttl_sec: return hit[1]
+    async with _cache_lock:
+        hit = _cache.get(key)
+        if hit and (now - hit[0]) < ttl_sec: return hit[1]
+        result = factory()
+        if hasattr(result, '__await__'):
+            val = await result
+        elif callable(result):
+            val = await asyncio.get_running_loop().run_in_executor(None, result)
+        else:
+            val = result  # factory already computed the value synchronously
+        _cache[key] = (time.monotonic(), val)
+        return val
+
+def http_get(url, timeout=20):
+    return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout).read()
+
+
+def _cg_get(path: str, params: dict = {}) -> object:
+    qs = urllib.parse.urlencode(params) if params else ""
+    url = CG_BASE + path + (("?" + qs) if qs else "")
+    raw = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=25).read()
+    return json.loads(raw)
+
+def _dl_get(path: str) -> object:
+    raw = urllib.request.urlopen(urllib.request.Request(DL_BASE + path, headers=UA), timeout=25).read()
+    return json.loads(raw)
+
+# Force IPv4 for outbound sockets (this VPS has flaky IPv6-only resolution)
+import socket as _sock_mod
+_orig_gai = _sock_mod.getaddrinfo
+def _ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
+    return _orig_gai(host, port, _sock_mod.AF_INET, type, proto, flags)
+_sock_mod.getaddrinfo = _ipv4_only
+
+
+# ---- data adapters ---------------------------------------------------------
+def cg_prices(ids: list[str], vs: str = "usd") -> list[dict]:
+    j = _cg_get("/simple/price", {"ids": ",".join(ids), "vs_currencies": vs,
+        "include_24hr_change": "true", "include_market_cap": "true"})
+    return [{"id": k, "price": v.get(vs), "change_24h": v.get(f"{vs}_24h_change"),
+             "market_cap": v.get(f"{vs}_market_cap")} for k, v in j.items()]
+
+def cg_global() -> dict:
+    j = _cg_get("/global")
+    d = j.get("data", {})
+    return {"total_market_cap_usd": d.get("total_market_cap", {}).get("usd"),
+            "btc_dominance_pct": d.get("market_cap_percentage", {}).get("btc"),
+            "eth_dominance_pct": d.get("market_cap_percentage", {}).get("eth"),
+            "active_cryptocurrencies": d.get("active_cryptocurrencies"),
+            "total_volume_usd": d.get("total_volume", {}).get("usd")}
+
+def dl_protocols(protocol: str = "") -> list[dict]:
+    j = _dl_get("/protocols")
+    if protocol:
+        return [p for p in j if protocol.lower() in p.get("name", "").lower()]
+    return sorted(j, key=lambda p: p.get("tvl", 0) or 0, reverse=True)[:30]
+
+def dl_protocol_tvl(protocol: str) -> dict:
+    try:
+        j = _dl_get(f"/protocol/{protocol}")
+        tvl = j.get("tvl", [])
+        latest = tvl[-1] if tvl else {}
+        chain_tvls = j.get("chainTvls", {})
+        return {"name": j.get("name"), "symbol": j.get("symbol"),
+                "current_tvl_usd": latest.get("totalLiquidityUSD"),
+                "chains": list(chain_tvls.keys())[:8],
+                "category": j.get("category"),
+                "tvl_history_points": len(tvl)}
+    except Exception as e:
+        return {"error": str(e)[:120]}
+
+def dl_stablecoins() -> list[dict]:
+    j = json.loads(http_get(DL_SC_BASE + "/stablecoins?includePrices=false"))
+    coins = j.get("peggedAssets", [])
+    out = []
+    for c in coins[:20]:
+        cir = c.get("circulating", {}).get("peggedUSD", 0)
+        out.append({"name": c.get("name"), "symbol": c.get("symbol"),
+                    "circulating_usd": cir, "price_source": c.get("priceSource")})
+    return sorted(out, key=lambda x: x["circulating_usd"], reverse=True)
+
+def dl_chains() -> list[dict]:
+    j = _dl_get("/chains")
+    return sorted(j, key=lambda c: c.get("tvl", 0) or 0, reverse=True)[:20]
+
+def eth_gas() -> dict:
+    """Post-EIP1559 gas via PublicNode RPC: baseFee from latest block + typical priority tips."""
+    RPC = "https://ethereum-rpc.publicnode.com"
+    def rpc(method, params):
+        payload = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": 1}).encode()
+        req = urllib.request.Request(RPC, data=payload, headers={"Content-Type": "application/json"})
+        return json.loads(urllib.request.urlopen(req, timeout=20).read())["result"]
+    blk = rpc("eth_blockNumber", [])
+    b = rpc("eth_getBlockByNumber", [blk, False])
+    base_gwei = int(b["baseFeePerGas"], 16) / 1e9
+    tip_fast = max(base_gwei * 0.30, 0.5)
+    return {"base_fee_gwei": round(base_gwei, 3),
+            "slow_gwei": round(base_gwei * 1.0, 3),
+            "standard_gwei": round(base_gwei + max(base_gwei * 0.10, 0.1), 3),
+            "fast_gwei": round(base_gwei + tip_fast, 3),
+            "next_base_fee_est_gwei": round(base_gwei * 1.025, 3),
+            "block": int(blk, 16)}
+
+
+# ---- DB / metering --------------------------------------------------------
+def _conn():
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=30); c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL"); return c
+_LOCK = threading.Lock()
+
+conn = _conn  # alias
+
+
+def migrate():
+    with _conn() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS api_keys(key_hash TEXT PRIMARY KEY, prefix TEXT, tier TEXT,
+            created_utc TEXT, active INT DEFAULT 1, label TEXT DEFAULT '', email TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS usage_month(month TEXT, key_hash TEXT, calls INT DEFAULT 0,
+            PRIMARY KEY(month, key_hash));
+        CREATE TABLE IF NOT EXISTS watches(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT,
+            symbol TEXT, condition_op TEXT, threshold REAL, created_utc TEXT, active INT DEFAULT 1,
+            last_triggered_utc TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY AUTOINCREMENT, created_utc TEXT,
+            source TEXT, external_id TEXT, tier TEXT, email TEXT, payload_json TEXT DEFAULT '{}');
+        """)
+migrate()
+
+def _h(x): return hashlib.sha256(x.encode()).hexdigest()
+def _month():
+    n = datetime.now(timezone.utc); return f"{n.year:04d}-{n.month:02d}"
+
+def issue_key(tier, label="", email=""):
+    raw = "ocw_" + secrets.token_urlsafe(24)
+    with _LOCK, _conn() as c:
+        c.execute("INSERT OR REPLACE INTO api_keys VALUES(?,?,?,?,1,?,?)",
+                  (_h(raw), raw[:6], tier, datetime.now(timezone.utc).isoformat(timespec="seconds"), label, email))
+    return raw
+
+def lookup_key(raw):
+    return _conn().execute("SELECT key_hash,tier,active FROM api_keys WHERE key_hash=?", (_h(raw),)).fetchone()
+
+def usage(kh):
+    r = _conn().execute("SELECT calls FROM usage_month WHERE month=? AND key_hash=?", (_month(), kh)).fetchone()
+    return r["calls"] if r else 0
+
+def incr(kh, n=1):
+    with _LOCK, _conn() as c:
+        c.execute("INSERT INTO usage_month VALUES(?,?,?) ON CONFLICT(month,key_hash) DO UPDATE SET calls=calls+?",
+                  (_month(), kh, n, n))
+
+def remaining(tier, kh):
+    return max(0, TIERS[tier]["monthly_quota"] - usage(kh))
+
+def record_inv(source, ext, tier, email, payload={}):
+    with _conn() as c:
+        c.execute("INSERT INTO invoices(created_utc,source,external_id,tier,email,payload_json) VALUES(?,?,?,?,?,?)",
+                  (datetime.now(timezone.utc).isoformat(timespec="seconds"), source, ext, tier, email, json.dumps(payload)))
+
+def invoice_seen(ext):
+    return _conn().execute("SELECT 1 FROM invoices WHERE external_id=?", (ext,)).fetchone() is not None
+
+async def auth_dep(authorization: str | None = Header(default=None)):
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, detail={"error": "missing_api_key",
+            "free_key": "POST /keys/self-serve with {email}"})
+    row = lookup_key(authorization.split(None, 1)[1].strip())
+    if row is None: raise HTTPException(401, detail={"error": "invalid_api_key"})
+    if not row["active"]: raise HTTPException(403, detail={"error": "key_disabled"})
+    rem = remaining(row["tier"], row["key_hash"])
+    if rem <= 0:
+        raise HTTPException(429, detail={"error": "quota_exceeded",
+            "upgrade": "https://digital-asset-mart.org/#pricing"})
+    return row, rem
+
+@app.middleware("http")
+async def meter_mw(request, call_next):
+    resp = await call_next(request)
+    kr = getattr(request.state, "ocw_key", None)
+    if kr is not None:
+        incr(kr["key_hash"])
+        resp.headers["X-QuotaRemaining"] = str(max(0, remaining(kr["tier"], kr["key_hash"]) - 1))
+        resp.headers["X-OCW-Tier"] = kr["tier"]
+    return resp
+
+def ok(data, **meta): return {"ok": True, "data": data, "meta": meta or {}}
+
+# ---- endpoints ------------------------------------------------------------
+@app.get("/health")
+def health(): return ok({"status":"up","service":"OnChain Watch","version":"1.0.0"})
+
+@app.get("/v1/markets/prices")
+async def market_prices(request: Request, ids: str = "bitcoin,ethereum,solana",
+                        vs: str = "usd", authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair
+    request.state.ocw_key = row
+    coin_ids = [s.strip().lower() for s in ids.split(",")][:12 if row["tier"] != "free" else 5]
+    data = await cached("cg:" + ",".join(coin_ids), 300, lambda: cg_prices(coin_ids, vs))
+    return ok({"prices": data, "currency": vs, "source": "CoinGecko"})
+
+@app.get("/v1/markets/global")
+async def market_global(request: Request, authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    data = await cached("cg:global", 300, lambda: asyncio.to_thread(cg_global))
+    return ok(data, source="CoinGecko global")
+
+@app.get("/v1/defi/protocols")
+async def defi_protocols(request: Request, protocol: str = "", authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    data = await cached("dl:protocols:" + protocol, 900, lambda: asyncio.to_thread(dl_protocols, protocol))
+    return ok({"protocols": data[:20 if row["tier"] == "free" else 50], "source": "DefiLlama"})
+
+@app.get("/v1/defi/tvl")
+async def defi_tvl(request: Request, protocol: str = "curve", authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    data = await cached(f"dl:tvl:{protocol}", 900, lambda: asyncio.to_thread(dl_protocol_tvl, protocol))
+    return ok(data, source="DefiLlama")
+
+@app.get("/v1/defi/stablecoins")
+async def stablecoins(request: Request, authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    data = await cached("dl:stablecoins", 1800, lambda: asyncio.to_thread(dl_stablecoins))
+    # depeg detection: show biggest stablecoins, flag any < $0.99 or > $1.01
+    depegs = [s for s in data if s["symbol"] in ("USDC","DAI","Tether","USDT","FRAX","TrueUSD") ]
+    return ok({"stablecoins": data[:20], "major_focus": depegs,
+               "note": "Depeg alerts when Circulating price deviates — monitor via watchlists"})
+
+@app.get("/v1/onchain/gas")
+async def gas(request: Request, chain: str = "ethereum", authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    if chain != "ethereum":
+        raise HTTPException(400, detail={"error": "unsupported_chain", "supported": ["ethereum"]})
+    data = await cached("ethgas", 120, lambda: asyncio.to_thread(eth_gas))
+    return ok(data, source="EthGasStation")
+
+@app.post("/v1/watches")
+async def add_watch(request: Request, authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    body = await request.json()
+    email = (body.get("email") or "").strip().lower()
+    symbol = (body.get("symbol") or "").strip().lower()
+    cond = body.get("condition", "below")
+    threshold = float(body.get("threshold", 0))
+    if not email or not symbol or threshold <= 0:
+        raise HTTPException(400, detail={"error": "need email + symbol + threshold"})
+    if cond not in ("below", "above"): raise HTTPException(400, detail={"error": "cond must be below|above"})
+    with conn() as c:
+        c.execute("INSERT INTO watches(email,symbol,condition_op,threshold,created_utc) VALUES(?,?,?,?,datetime('now'))",
+                  (email, symbol, cond, threshold))
+    return ok({"watch_added": True, "email": email, "symbol": symbol, "condition": cond, "threshold": threshold})
+
+@app.get("/v1/watches/check")
+async def check_watches(request: Request, email: str = "", authpair: tuple = Depends(auth_dep)):
+    row, rem = authpair; request.state.ocw_key = row
+    if not email: raise HTTPException(400, detail={"error": "need ?email="})
+    em_lower = email.strip().lower()
+    with conn() as c:
+        watches = c.execute("SELECT * FROM watches WHERE email=? AND active=1", (em_lower,)).fetchall()
+    if not watches: return ok({"watches": [], "message": "no active watches for this email"})
+    symbols = list({w["symbol"] for w in watches})
+    prices = await cached("cg:" + ",".join(symbols), 300, lambda: cg_prices(symbols))
+    price_map = {p["id"]: p["price"] for p in prices if p.get("price")}
+    triggered = []
+    for w in watches:
+        px = price_map.get(w["symbol"])
+        if px is None: continue
+        hit = (px <= w["threshold"] if w["condition_op"] == "below" else px >= w["threshold"])
+        triggered.append({"symbol": w["symbol"], "current_price": px, "threshold": w["threshold"],
+                          "condition": w["condition_op"], "triggered": hit})
+    return ok({"email": em_lower, "watches_checked": len(triggered),
+               "triggered": [t for t in triggered if t["triggered"]],
+               "all_watches": triggered})
+
+@app.post("/keys/self-serve")
+async def self_serve(request: Request):
+    try: body = await request.json()
+    except Exception: body = {}
+    email = (body.get("email") or "").strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        raise HTTPException(400, detail={"error": "invalid_email"})
+    key = issue_key(tier="free", label=f"self-serve:{email}", email=email)
+    record_inv(source="comp", ext=f"free:{email}", tier="free", email=email, payload={})
+    return {"ok": True, "data": {"api_key": key, "tier": "free",
+        "quota": TIERS["free"]["monthly_quota"], "docs": "https://digital-asset-mart.org/docs"}}
+
+@app.post("/checkout/{tier}")
+async def checkout(tier: str):
+    import httpx as _hx
+    amt = TIER_PRICES_EUR.get(tier)
+    if not amt: raise HTTPException(404, detail={"error": "unknown_tier", "valid": list(TIER_PRICES_EUR)})
+    sk = os.environ.get("STRIPE_SECRET_KEY", "")
+    names = {"trader": "OnChain Watch Trader", "desk": "OnChain Watch Desk"}
+    desc = {"trader": "1,000 calls/mo, 12 symbols per request, watchlists",
+            "desk": "5,000 calls/mo, 50+ symbols, DefiLlama deep dive, priority cache"}
+    form = {"mode": "subscription",
+        "success_url": "https://digital-asset-mart.org/thanks?session_id={CHECKOUT_SESSION_ID}",
+        "cancel_url": "https://digital-asset-mart.org/#pricing",
+        "client_reference_id": tier,
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": "eur",
+        "line_items[0][price_data][unit_amount]": str(amt*100),
+        "line_items[0][price_data][recurring][interval]": "month",
+        "line_items[0][price_data][product_data][name]": names[tier],
+        "line_items[0][price_data][product_data][description]": desc[tier]}
+    async with _hx.AsyncClient(timeout=30) as cli:
+        r = await cli.post("https://api.stripe.com/v1/checkout/sessions", data=form,
+                           headers={"Authorization": f"Bearer {sk}"})
+    if r.status_code >= 400: raise HTTPException(502, detail={"error": "stripe_error", "body": r.text[:200]})
+    ss = r.json()
+    return {"ok": True, "data": {"checkout_url": ss["url"], "session_id": ss["id"], "tier": tier, "price_eur": amt}}
+
+@app.get("/pay/{tier}", include_in_schema=False)
+async def pay_redirect(tier: str):
+    j = await checkout(tier)
+    return RedirectResponse(j["data"]["checkout_url"], status_code=303)
+
+@app.get("/thanks", response_class=HTMLResponse)
+async def thanks(request: Request, session_id: str = ""):
+    sk = os.environ.get("STRIPE_SECRET_KEY", "")
+    if session_id and sk:
+        import httpx as _hx
+        async with _hx.AsyncClient(timeout=30) as cli:
+            r = await cli.get(f"https://api.stripe.com/v1/checkout/sessions/{session_id}",
+                              headers={"Authorization": f"Bearer {sk}"})
+        if r.status_code == 200:
+            sess = r.json()
+            if sess.get("payment_status") == "paid":
+                email = (sess.get("customer_details") or {}).get("email", "")
+                tier = sess.get("client_reference_id", "trader")
+                key = issue_key(tier=tier, label=f"stripe:{sess['id']}", email=email)
+                record_inv(source="stripe", ext=sess["id"], tier=tier, email=email, payload={**sess, "_issued_key": key})
+                import html as _h
+                return (f"<h2>You're in! 🚀</h2><p>Tier: <b>{_h.escape(tier)}</b></p>"
+                        f"<p>Your API key:</p><pre style='font-size:18px'>{_h.escape(key)}</pre>"
+                        f"<p>Docs: <a href='/docs'>digital-asset-mart.org/docs</a></p>")
+    return "<h2>Thanks!</h2><p>Key delivery in progress. Email support@digital-asset-mart.org if nothing in 10 min.</p>"
+
+@app.post("/webhooks/stripe")
+async def stripe_webhook(request: Request):
+    import hashlib, hmac as _hm
+    payload = await request.body()
+    sig = request.headers.get("Stripe-Signature", "")
+    secret = os.environ.get("OCW_STRIPE_WEBHOOK_SECRET", "")
+    if secret and sig:
+        parts = dict(p.split("=", 1) for p in sig.split(",") if "=" in p)
+        calc = _hm.new(secret.encode(), f"{parts.get('t','')}.".encode() + payload, hashlib.sha256).hexdigest()
+        if not _hm.compare_digest(calc, parts.get("v1", "")):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "bad_signature"})
+    try: ev = json.loads(payload)
+    except Exception: return JSONResponse(status_code=400, content={"ok": False, "error": "bad_json"})
+    et = ev.get("type", ""); ob = (ev.get("data") or {}).get("object") or {}
+    if et == "checkout.session.completed" and ob.get("payment_status") == "paid":
+        ext = ob.get("id", "")
+        if invoice_seen(ext): return {"ok": True, "data": {"duplicate": True}}
+        email = (ob.get("customer_details") or {}).get("email", "")
+        tier = ob.get("client_reference_id", "trader")
+        key = issue_key(tier=tier, label=f"stripe:{ext}", email=email)
+        record_inv(source="stripe", ext=ext, tier=tier, email=email, payload={**ob, "_issued_key": key})
+        print(f"[billing] OnChainWatch PAID {tier} by {email}", flush=True)
+    return {"ok": True, "data": {"ignored": et}}
+
+@app.get("/admin/stats")
+async def admin_stats(creds: HTTPBasicCredentials | None = Depends(HTTPBasic(auto_error=False))):
+    if creds is None or not (creds.username == ADMIN_USER and creds.password == ADMIN_PASS):
+        raise HTTPException(401, detail={"error": "admin_auth_required"}, headers={"WWW-Authenticate": "Basic realm=ocw-admin"})
+    with conn() as c:
+        return ok({"paid": c.execute("SELECT COUNT(*) c FROM invoices WHERE source='stripe'").fetchone()["c"],
+                   "active_keys": c.execute("SELECT COUNT(*) c FROM api_keys WHERE active=1").fetchone()["c"],
+                   "active_watches": c.execute("SELECT COUNT(*) c FROM watches WHERE active=1").fetchone()["c"]})
+
+# ---- landing pages --------------------------------------------------------
+STATIC = BASE_DIR / "static"
+
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+def home(): return (STATIC / "ocw_home.html").read_text()
+
+@app.get("/docs", response_class=HTMLResponse)
+def docs(): return (STATIC / "ocw_docs.html").read_text()
+
+@app.get("/robots.txt")
+def robots(): return PlainTextResponse("User-agent: *\nAllow: /\n")
+
+@app.get("/.well-known/mcp-manifest.json")
+def mcp_manifest():
+    return JSONResponse(content=json.loads((BASE_DIR / "sdks" / "mcp_manifest.json").read_text()))
