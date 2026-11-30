@@ -16,6 +16,13 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 app = FastAPI(title="OnChain Watch API", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET","POST"], allow_headers=["*"])
 
+
+# ---- branding ----
+import sys as _sb
+_sb.path.insert(0, "/home/hermes/apps/_shared")
+from branding import mount_brand_routes
+mount_brand_routes(app, 'onchainwatch')
+
 BASE_DIR = Path(__file__).resolve().parents[1]
 DB_PATH = os.environ.get("OCW_DB_PATH", str(BASE_DIR / "data" / "onchainwatch.db"))
 ADMIN_USER = "ocwadmin"; ADMIN_PASS = os.environ.get("OCW_ADMIN_PASS", "OnChain-adm1n-2026")
@@ -447,7 +454,7 @@ async def stripe_webhook(request: Request):
         print(f"[billing] OnChainWatch PAID {tier} by {email}", flush=True)
     return {"ok": True, "data": {"ignored": et}}
 
-@app.get("/admin/stats")
+@app.get("/admin/stats", include_in_schema=False)
 async def admin_stats(creds: HTTPBasicCredentials | None = Depends(HTTPBasic(auto_error=False))):
     if creds is None or not (creds.username == ADMIN_USER and creds.password == ADMIN_PASS):
         raise HTTPException(401, detail={"error": "admin_auth_required"}, headers={"WWW-Authenticate": "Basic realm=ocw-admin"})
@@ -582,6 +589,3 @@ def _smartparse(d):
             try: out[k]=ast.literal_eval(v)
             except Exception: out[k]=v
         else: out[k]=v
-    return out
-
-
