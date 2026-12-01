@@ -1,13 +1,13 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "org.digital-asset-mart/onchain-watch",
-  "description": "Crypto prices, Ethereum gas, and stablecoin watch registration and event replay.",
+  "description": "Crypto prices, Ethereum gas, and stablecoin watch registration, evaluation, and replay.",
   "title": "OnChain Watch",
   "repository": {
     "url": "https://github.com/Open-Agent-Utilities/onchainwatch-api",
     "source": "github"
   },
-  "version": "1.3.0",
+  "version": "1.4.0",
   "websiteUrl": "https://digital-asset-mart.org",
   "remotes": [
     {

@@ -649,7 +649,12 @@ def evaluate_depeg_watches(owner_key_hash: str, email: str | None, live: dict) -
         )]
     return {"email": email, "watches_evaluated": len(watches), "triggered_now": triggered_new,
             "history": history, "live": live["stables"], "unhealthy_count": live["unhealthy_count"],
-            "coverage": live["coverage"]}
+            "coverage": live["coverage"], "assessed_at": observed_at}
+
+
+DEPEG_EVALUATE_DESCRIPTION = (
+    "Evaluate this key's stablecoin watches once and record any breach or quote-coverage transitions."
+)
 
 
 @app.get("/v1/depegs/feed")
@@ -730,7 +735,7 @@ from mcp_transport import build_mcp_router, _proxy, format_tool_path
 
 
 _MCP_PORT = 8805
-_MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.3.0', 'Crypto prices, Ethereum gas, and stablecoin watch registration and event replay.')
+_MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.4.0', 'Crypto prices, Ethereum gas, and stablecoin watch registration, evaluation, and replay.')
 
 _MCP_TOOL_TABLE = [
     {"name": 'ocw_prices', "description": 'Crypto prices + 24h change', "method": 'GET', "path": '/v1/markets/prices?ids={ids}',
@@ -741,6 +746,11 @@ _MCP_TOOL_TABLE = [
      "schema": {'type': 'object'}, "body": None},
     {"name": 'ocw_depeg_watch', "description": 'Register a depeg watch', "method": 'POST', "path": '/v1/depegs/watches',
      "schema": {'type': 'object', 'properties': {'email': {'type': 'string'}, 'symbol': {'type': 'string'}, 'max_deviation_pct': {'type': 'number', 'default': 0.5}}, 'required': ['email', 'symbol']}, "body": {'email': '{email}', 'symbol': '{symbol}', 'max_deviation_pct': '{max_deviation_pct}'}},
+    {"name": "ocw_depeg_evaluate", "description": DEPEG_EVALUATE_DESCRIPTION, "method": "GET",
+     "path": "/v1/depegs/feed", "body": None,
+     "schema": {"type": "object", "additionalProperties": False, "properties": {
+         "email": {"type": "string", "minLength": 1, "description": "Optional filter for a watch's registration email."},
+     }}},
     {"name": "ocw_depeg_events", "description": DEPEG_EVENTS_DESCRIPTION, "method": "GET",
      "path": "/v1/depegs/events", "body": None,
      "schema": {"type": "object", "additionalProperties": False, "properties": {
@@ -757,6 +767,14 @@ def _mcp_handler(tool, args, caller_key):
             filled[k] = spec_["default"]
     path = format_tool_path(tool["path"], filled)
     payload = None
+    if tool["name"] == "ocw_depeg_evaluate":
+        if filled.keys() - props.keys():
+            raise ValueError("Unexpected watch evaluation argument")
+        if "email" in filled:
+            email = filled["email"]
+            if not isinstance(email, str) or not email.strip():
+                raise ValueError("Email filter must be a nonempty string")
+            path += "?" + urllib.parse.urlencode({"email": email})
     if tool["name"] == "ocw_depeg_events":
         if filled.keys() - props.keys():
             raise ValueError("Unexpected replay argument")

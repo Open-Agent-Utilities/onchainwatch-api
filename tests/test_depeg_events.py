@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -166,3 +167,71 @@ class ReplayTests(TestCase):
         for invalid in ({"limit": True}, {"limit": 0}, {"limit": 101}, {"owner": "other"}):
             with self.assertRaises(ValueError):
                 ocw._mcp_handler(tool, invalid, "caller")
+
+    def test_mcp_evaluation_forwards_only_a_valid_optional_email(self):
+        tool = next(t for t in ocw._MCP_TOOL_TABLE if t["name"] == "ocw_depeg_evaluate")
+        with patch.object(ocw, "_proxy", return_value={"data": {"watches_evaluated": 1}}) as proxy:
+            result = ocw._mcp_handler(tool, {}, "caller")
+            self.assertEqual(result, {"watches_evaluated": 1})
+            proxy.assert_called_once_with("http://127.0.0.1:8805", "/v1/depegs/feed", token="caller", payload=None)
+            proxy.reset_mock()
+            email = "qa+lane&tag@example.invalid"
+            ocw._mcp_handler(tool, {"email": email}, "caller")
+            self.assertEqual(parse_qs(urlsplit(proxy.call_args.args[1]).query), {"email": [email]})
+            self.assertEqual(proxy.call_args.kwargs, {"token": "caller", "payload": None})
+            proxy.reset_mock()
+            for invalid in ({"email": None}, {"email": True}, {"email": " "}, {"owner": "other"}):
+                with self.assertRaises(ValueError):
+                    ocw._mcp_handler(tool, invalid, "caller")
+            proxy.assert_not_called()
+
+    def test_mcp_register_evaluate_replay_uses_one_key_and_observation(self):
+        owner = ocw.issue_key("free", label="owner")
+        other = ocw.issue_key("free", label="other")
+        email = "watch+test@example.invalid"
+        ocw.register_depeg_watch(ocw._h(other), email, "USDC", 1.0)
+        ocw.register_depeg_watch(ocw._h(owner), "unselected@example.invalid", "USDC", 1.0)
+        observed = sample(1, .98)
+        with TestClient(ocw.app) as client:
+            def loopback(base, path, token, payload=None):
+                header = {"Authorization": f"Bearer {token}"}
+                if payload is None:
+                    response = client.get(path, headers=header)
+                else:
+                    response = client.post(path, headers=header, json=payload)
+                response.raise_for_status()
+                return response.json()
+
+            def call(name, arguments, caller=owner):
+                response = client.post("/mcp", headers={"Authorization": f"Bearer {caller}"}, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                })
+                response.raise_for_status()
+                result = response.json()["result"]
+                self.assertFalse(result["isError"], result)
+                return json.loads(result["content"][0]["text"])
+
+            with (patch.object(ocw, "_proxy", side_effect=loopback),
+                  patch.object(ocw, "_cache", {}),
+                  patch.object(ocw, "depeg_status", return_value=observed) as provider):
+                watch = call("ocw_depeg_watch", {"email": email, "symbol": "USDC", "max_deviation_pct": 1})
+                first = call("ocw_depeg_evaluate", {"email": f" {email.upper()} "})
+                self.assertEqual(first["assessed_at"], observed["assessed_at"])
+                self.assertEqual(first["email"], email)
+                self.assertEqual(first["watches_evaluated"], 1)
+                self.assertEqual(len(first["triggered_now"]), 1)
+                page = call("ocw_depeg_events", {"limit": 1})
+                self.assertEqual(page["events"][0]["watch_id"], watch["watch_id"])
+                self.assertEqual(page["events"][0]["observed_at"], first["assessed_at"])
+                self.assertEqual(page["events"][0]["event_type"], "depeg_opened")
+                repeated = call("ocw_depeg_evaluate", {"email": email})
+                self.assertEqual(repeated["assessed_at"], first["assessed_at"])
+                self.assertEqual(repeated["triggered_now"], [])
+                self.assertEqual(call("ocw_depeg_events", {"cursor": page["next_cursor"]}), {
+                    "events": [], "has_more": False, "next_cursor": page["next_cursor"],
+                })
+                self.assertEqual(call("ocw_depeg_events", {}, caller=other)["events"], [])
+                provider.assert_called_once()
+        self.assertEqual(ocw.usage(ocw._h(owner)), 5)
+        self.assertEqual(ocw.usage(ocw._h(other)), 1)
