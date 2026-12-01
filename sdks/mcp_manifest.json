@@ -1,6 +1,6 @@
 {
   "name": "onchain-watch",
-  "description": "Crypto prices, Ethereum gas, stablecoin peg coverage and watch registration.",
+  "description": "Crypto prices, Ethereum gas, and stablecoin watch registration and event replay.",
   "server": {
     "transport": "streamable-http",
     "base_url": "https://digital-asset-mart.org",
@@ -60,6 +60,26 @@
           "email",
           "symbol"
         ]
+      }
+    },
+    {
+      "name": "ocw_depeg_events",
+      "description": "Replay this key's recorded stablecoin watch events in order after an optional cursor.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 25
+          }
+        }
       }
     }
   ],

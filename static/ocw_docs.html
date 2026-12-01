@@ -7,6 +7,7 @@
 body{font:15px/1.65 -apple-system,BlinkMacSystemFont,sans-serif;color:#1a1618;background:#faf8f5;max-width:860px;margin:0 auto;padding:24px}
 header{border-bottom:1px solid #ead8c5;padding:14px 0;display:flex;justify-content:space-between}
 a{color:#92400e;text-decoration:none}
+#depeg-events a{text-decoration:underline}
 h1{margin:30px 0 8px;font-size:26px}h2{margin:26px 0 8px;font-size:20px}
 code{background:#fdf0dd;padding:2px 5px;border-radius:4px;overflow-wrap:anywhere}
 pre{background:#2d1f0f;color:#ffd4a3;padding:14px;border-radius:8px;overflow-x:auto;font-size:13px;margin:12px 0}
@@ -42,8 +43,15 @@ b.disabled=false;b.textContent='Get my key';}
 <p><span class="method">POST</span> <b>/v1/watches</b> — Body <code>{"email":"…","symbol":"ethereum","condition":"below","threshold":2500}</code>.</p>
 <p><span class="method">GET</span> <b>/v1/watches/check?email=…</b> — Check your key’s price watches for this email.</p>
 <p><span class="method">POST</span> <b>/v1/depegs/watches</b> — Register a stablecoin watch using <code>{"email":"…","symbol":"USDC","max_deviation_pct":0.5}</code>. The watch belongs to the bearer key used to create it. Retrying the same registration returns its existing watch ID.</p>
-<p><span class="method">GET</span> <b>/v1/depegs/feed</b> — Evaluate your key’s depeg watches. Pass <code>?email=…</code> to filter the result. A new alert is recorded when a watch first meets its threshold or meets it again after an observed recovery. Polling again during the same breach does not create another alert. Missing prices are shown in coverage and leave the last known watch state in place.</p>
+<p id="depeg-feed"><span class="method">GET</span> <b>/v1/depegs/feed</b> — Evaluate your key’s depeg watches. Pass <code>?email=…</code> to filter the result. A new alert is recorded when a watch first meets its threshold or meets it again after an observed recovery. Polling again during the same breach does not create another alert. Missing prices are shown in coverage and leave the last known watch state in place.</p>
 <p>Re-register watches created before key ownership was introduced. Legacy email-only watches and alerts cannot be retrieved by email. When switching to a new key, register its watches again.</p>
+
+<section id="depeg-events" tabindex="-1">
+<h2>Replay stablecoin watch events</h2>
+<p>Call <code>ocw_depeg_events</code> over MCP, or send an authenticated <code>GET /v1/depegs/events</code>. Start without a cursor and save <code>next_cursor</code> after processing each page. Pass it as <code>cursor</code> on your next call. Use <code>has_more</code> to drain additional pages. The default limit is 25 and the maximum is 100. A caught-up read keeps the cursor you supplied.</p>
+<p>Each event includes its reference, watch ID, symbol, threshold, observation time and recording time, plus price and deviation when observed. The event types are <code>depeg_opened</code>, <code>depeg_recovered</code>, <code>coverage_missing</code>, and <code>coverage_restored</code>. When the same quote restores coverage and changes breach state, replay lists the restoration first.</p>
+<p>Replay reads saved events for your bearer key. Use the existing <a href="#depeg-feed">watch feed</a> to evaluate fresh quotes. Existing key-owned alerts appear as openings and may lack a threshold or observation time. Recovery and coverage history starts when the current evaluator records it. Use the same key with the saved cursor.</p>
+</section>
 
 <h2>Auth</h2><pre>Authorization: Bearer ocw_YOUR_KEY</pre>
 

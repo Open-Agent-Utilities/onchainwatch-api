@@ -10,7 +10,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -224,8 +224,11 @@ def migrate():
         columns = {
             "watches": {"owner_key_hash": "TEXT"},
             "depeg_watches": {"owner_key_hash": "TEXT", "last_assessed_at": "TEXT",
-                              "in_breach": "INTEGER NOT NULL DEFAULT 0"},
-            "depeg_alerts": {"owner_key_hash": "TEXT", "watch_id": "INTEGER", "assessed_at": "TEXT"},
+                              "in_breach": "INTEGER NOT NULL DEFAULT 0",
+                              "coverage_missing": "INTEGER NOT NULL DEFAULT 0"},
+            "depeg_alerts": {"owner_key_hash": "TEXT", "watch_id": "INTEGER", "assessed_at": "TEXT",
+                             "event_owner_key_hash": "TEXT", "event_ref": "TEXT", "event_type": "TEXT",
+                             "threshold_pct": "REAL"},
         }
         for table, additions in columns.items():
             present = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
@@ -235,6 +238,24 @@ def migrate():
         c.execute("CREATE INDEX IF NOT EXISTS watches_owner ON watches(owner_key_hash, email, active)")
         c.execute("CREATE INDEX IF NOT EXISTS depeg_watches_owner ON depeg_watches(owner_key_hash, email, active)")
         c.execute("CREATE INDEX IF NOT EXISTS depeg_alerts_owner ON depeg_alerts(owner_key_hash, id)")
+        c.execute("CREATE INDEX IF NOT EXISTS depeg_events_owner ON depeg_alerts(event_owner_key_hash, id)")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS depeg_events_ref ON depeg_alerts(event_ref) WHERE event_ref IS NOT NULL")
+        c.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS depeg_coverage_observation
+            ON depeg_alerts(watch_id, assessed_at, event_type)
+            WHERE event_type IN ('coverage_missing', 'coverage_restored')
+        """)
+        # Older code can still write openings after a rollback. Backfill only rows it owned.
+        # A threshold belongs to an immutable watch; re-registering with another threshold creates a new watch.
+        c.create_function("depeg_event_ref", 0, lambda: secrets.token_hex(16))
+        c.execute("""
+            UPDATE depeg_alerts SET event_owner_key_hash=owner_key_hash, event_ref=depeg_event_ref(),
+                event_type='depeg_opened', threshold_pct=(
+                    SELECT max_dev_pct FROM depeg_watches
+                    WHERE id=depeg_alerts.watch_id AND owner_key_hash=depeg_alerts.owner_key_hash
+                )
+            WHERE owner_key_hash IS NOT NULL AND owner_key_hash <> '' AND event_ref IS NULL
+        """)
 migrate()
 
 def _h(x): return hashlib.sha256(x.encode()).hexdigest()
@@ -243,20 +264,22 @@ def _month():
 
 def issue_key(tier, label="", email=""):
     raw = "ocw_" + secrets.token_urlsafe(24)
-    with _LOCK, _conn() as c:
+    with _LOCK, closing(_conn()) as c, c:
         c.execute("INSERT OR REPLACE INTO api_keys VALUES(?,?,?,?,1,?,?)",
                   (_h(raw), raw[:6], tier, datetime.now(timezone.utc).isoformat(timespec="seconds"), label, email))
     return raw
 
 def lookup_key(raw):
-    return _conn().execute("SELECT key_hash,tier,active FROM api_keys WHERE key_hash=?", (_h(raw),)).fetchone()
+    with closing(_conn()) as c:
+        return c.execute("SELECT key_hash,tier,active FROM api_keys WHERE key_hash=?", (_h(raw),)).fetchone()
 
 def usage(kh):
-    r = _conn().execute("SELECT calls FROM usage_month WHERE month=? AND key_hash=?", (_month(), kh)).fetchone()
-    return r["calls"] if r else 0
+    with closing(_conn()) as c:
+        row = c.execute("SELECT calls FROM usage_month WHERE month=? AND key_hash=?", (_month(), kh)).fetchone()
+        return row["calls"] if row else 0
 
 def incr(kh, n=1):
-    with _LOCK, _conn() as c:
+    with _LOCK, closing(_conn()) as c, c:
         c.execute("INSERT INTO usage_month VALUES(?,?,?) ON CONFLICT(month,key_hash) DO UPDATE SET calls=calls+?",
                   (_month(), kh, n, n))
 
@@ -568,6 +591,22 @@ def register_depeg_watch(owner_key_hash: str, email: str, symbol: str, threshold
         return watch.lastrowid
 
 
+def record_depeg_event(c, watch, event_type, observed_at, current=None):
+    # Keep the legacy history owner and email only on opening alerts, including on rollback.
+    opening = event_type == "depeg_opened"
+    quote = current or {}
+    c.execute(
+        """INSERT INTO depeg_alerts(email,symbol,price,dev_pct,direction,created_utc,
+                                    owner_key_hash,watch_id,assessed_at,event_owner_key_hash,
+                                    event_ref,event_type,threshold_pct)
+           VALUES(?,?,?,?,?,datetime('now'),?,?,?,?,?,?,?)""",
+        (watch["email"] if opening else None, watch["symbol"], quote.get("price"),
+         quote.get("deviation_pct"), quote.get("direction"),
+         watch["owner_key_hash"] if opening else None, watch["id"], observed_at,
+         watch["owner_key_hash"], secrets.token_hex(16), event_type, watch["max_dev_pct"]),
+    )
+
+
 def evaluate_depeg_watches(owner_key_hash: str, email: str | None, live: dict) -> dict:
     observed_at = live["assessed_at"]
     prices = {stable["symbol"].upper(): stable for stable in live["stables"]}
@@ -578,28 +617,32 @@ def evaluate_depeg_watches(owner_key_hash: str, email: str | None, live: dict) -
         # Serialize updating the observation and recording its crossing.
         c.execute("BEGIN IMMEDIATE")
         watches = c.execute(
-            "SELECT * FROM depeg_watches WHERE owner_key_hash=? AND active=1" + email_filter, scope,
+            "SELECT * FROM depeg_watches WHERE owner_key_hash=? AND active=1" + email_filter + " ORDER BY id", scope,
         ).fetchall()
         for watch in watches:
+            # The evaluator stores the canonical UTC microsecond timestamps it produces.
             if watch["last_assessed_at"] and observed_at <= watch["last_assessed_at"]:
                 continue
             current = prices.get(watch["symbol"])
+            # This flag tracks the last recorded coverage event. Older code never writes
+            # coverage events, so the recorded interval stays open until a valid new observation.
             if current is None:
-                c.execute("UPDATE depeg_watches SET last_assessed_at=? WHERE id=?", (observed_at, watch["id"]))
+                if not watch["coverage_missing"]:
+                    record_depeg_event(c, watch, "coverage_missing", observed_at)
+                c.execute("UPDATE depeg_watches SET last_assessed_at=?, coverage_missing=1 WHERE id=?",
+                          (observed_at, watch["id"]))
                 continue
             in_breach = abs(current["deviation_pct"]) >= watch["max_dev_pct"]
-            c.execute("UPDATE depeg_watches SET last_assessed_at=?, in_breach=? WHERE id=?",
+            if watch["coverage_missing"]:
+                record_depeg_event(c, watch, "coverage_restored", observed_at, current)
+            c.execute("UPDATE depeg_watches SET last_assessed_at=?, in_breach=?, coverage_missing=0 WHERE id=?",
                       (observed_at, in_breach, watch["id"]))
             if in_breach and not watch["in_breach"]:
-                c.execute(
-                    """INSERT INTO depeg_alerts(email,symbol,price,dev_pct,direction,created_utc,
-                                                owner_key_hash,watch_id,assessed_at)
-                       VALUES(?,?,?,?,?,datetime('now'),?,?,?)""",
-                    (watch["email"], watch["symbol"], current["price"], current["deviation_pct"],
-                     current["direction"], owner_key_hash, watch["id"], observed_at),
-                )
+                record_depeg_event(c, watch, "depeg_opened", observed_at, current)
                 triggered_new.append({"symbol": watch["symbol"], "price": current["price"],
                                       "deviation_pct": current["deviation_pct"], "direction": current["direction"]})
+            elif not in_breach and watch["in_breach"]:
+                record_depeg_event(c, watch, "depeg_recovered", observed_at, current)
         history = [dict(record) for record in c.execute(
             """SELECT symbol,price,dev_pct,direction,created_utc,assessed_at FROM depeg_alerts WHERE owner_key_hash=?"""
             + email_filter + " ORDER BY id DESC LIMIT 25", scope,
@@ -616,6 +659,54 @@ async def depegs_feed(request: Request, email: str | None = None, authpair: tupl
     live = await cached("depegs:live", 300, lambda: asyncio.to_thread(depeg_status))
     result = await asyncio.to_thread(evaluate_depeg_watches, row["key_hash"], email, live)
     return ok(result)
+
+
+DEPEG_EVENTS_DESCRIPTION = "Replay this key's recorded stablecoin watch events in order after an optional cursor."
+DEPEG_CURSOR_PATTERN = r"^[0-9a-f]{32}$"
+DEPEG_EVENTS_DEFAULT, DEPEG_EVENTS_MAX = 25, 100
+
+
+def read_depeg_events(owner_key_hash: str, cursor: str | None, limit: int) -> dict:
+    position = 0
+    with closing(conn()) as c:
+        if cursor is not None:
+            if not re.fullmatch(DEPEG_CURSOR_PATTERN, cursor):
+                raise ValueError("invalid_cursor")
+            anchor = c.execute(
+                "SELECT id FROM depeg_alerts WHERE event_owner_key_hash=? AND event_ref=?",
+                (owner_key_hash, cursor),
+            ).fetchone()
+            if anchor is None:
+                raise ValueError("invalid_cursor")
+            position = anchor["id"]
+        rows = c.execute(
+            """SELECT event_ref,event_type,watch_id,symbol,threshold_pct,price,
+                      dev_pct AS deviation_pct,direction,assessed_at AS observed_at,
+                      strftime('%Y-%m-%dT%H:%M:%SZ', created_utc) AS recorded_at
+               FROM depeg_alerts WHERE event_owner_key_hash=? AND id>?
+               ORDER BY id LIMIT ?""",
+            (owner_key_hash, position, limit + 1),
+        ).fetchall()
+    events = [dict(row) for row in rows[:limit]]
+    return {"events": events, "has_more": len(rows) > limit,
+            "next_cursor": events[-1]["event_ref"] if events else cursor}
+
+
+@app.get("/v1/depegs/events", description=DEPEG_EVENTS_DESCRIPTION)
+async def depegs_events(
+    request: Request,
+    cursor: str | None = None,
+    limit: int = Query(DEPEG_EVENTS_DEFAULT, ge=1, le=DEPEG_EVENTS_MAX),
+    authpair: tuple = Depends(auth_dep),
+):
+    row, _ = authpair
+    try:
+        page = await asyncio.to_thread(read_depeg_events, row["key_hash"], cursor, limit)
+    except ValueError as error:
+        raise HTTPException(400, detail={"error": str(error)}) from None
+    request.state.ocw_key = row
+    return ok(page)
+
 
 @app.get("/bundle", response_class=HTMLResponse, include_in_schema=False)
 def bundle_page(): return (STATIC / "bundle.html").read_text()
@@ -639,7 +730,7 @@ from mcp_transport import build_mcp_router, _proxy, format_tool_path
 
 
 _MCP_PORT = 8805
-_MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.2.0', 'Crypto markets, DeFi TVL, gas, and stablecoin depeg alerts.')
+_MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.3.0', 'Crypto prices, Ethereum gas, and stablecoin watch registration and event replay.')
 
 _MCP_TOOL_TABLE = [
     {"name": 'ocw_prices', "description": 'Crypto prices + 24h change', "method": 'GET', "path": '/v1/markets/prices?ids={ids}',
@@ -650,6 +741,12 @@ _MCP_TOOL_TABLE = [
      "schema": {'type': 'object'}, "body": None},
     {"name": 'ocw_depeg_watch', "description": 'Register a depeg watch', "method": 'POST', "path": '/v1/depegs/watches',
      "schema": {'type': 'object', 'properties': {'email': {'type': 'string'}, 'symbol': {'type': 'string'}, 'max_deviation_pct': {'type': 'number', 'default': 0.5}}, 'required': ['email', 'symbol']}, "body": {'email': '{email}', 'symbol': '{symbol}', 'max_deviation_pct': '{max_deviation_pct}'}},
+    {"name": "ocw_depeg_events", "description": DEPEG_EVENTS_DESCRIPTION, "method": "GET",
+     "path": "/v1/depegs/events", "body": None,
+     "schema": {"type": "object", "additionalProperties": False, "properties": {
+         "cursor": {"type": "string", "pattern": DEPEG_CURSOR_PATTERN},
+         "limit": {"type": "integer", "minimum": 1, "maximum": DEPEG_EVENTS_MAX, "default": DEPEG_EVENTS_DEFAULT},
+     }}},
 ]
 
 def _mcp_handler(tool, args, caller_key):
@@ -660,6 +757,13 @@ def _mcp_handler(tool, args, caller_key):
             filled[k] = spec_["default"]
     path = format_tool_path(tool["path"], filled)
     payload = None
+    if tool["name"] == "ocw_depeg_events":
+        if filled.keys() - props.keys():
+            raise ValueError("Unexpected replay argument")
+        limit = filled["limit"]
+        if type(limit) is not int or not 1 <= limit <= DEPEG_EVENTS_MAX:
+            raise ValueError("Invalid limit")
+        path += "?" + urllib.parse.urlencode(filled)
     if tool["method"] == "POST" and tool["body"]:
         email = filled.get("email")
         symbol = filled.get("symbol")

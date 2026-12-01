@@ -48,6 +48,14 @@ Other MCP clients can use the same URL with Streamable HTTP and the `Authorizati
 - `POST /mcp` — MCP streamable-HTTP transport (protocol 2025-03-26)
 - `GET /docs` — OpenAPI docs; `GET /openapi.json` — raw schema
 
+## Stablecoin watch replay
+
+Call `ocw_depeg_events` over MCP or `GET /v1/depegs/events` with the same bearer
+key that owns the watches. Omit the cursor to start at the earliest saved
+event. Save `next_cursor` after processing and pass it as `cursor` on your next
+call. Replay includes breach and quote-coverage transitions recorded by the
+watch feed. [Replay contract](https://digital-asset-mart.org/docs#depeg-events)
+
 ## Status
 Live in production since 2026-11-30. All endpoints verified with real upstream data
 (FRED, CoinGecko, DefiLlama, crt.sh, RDAP, Internet Archive, public RPCs).
