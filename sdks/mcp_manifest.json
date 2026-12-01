@@ -1,103 +1,79 @@
 {
- "name": "onchain-watch",
- "description": "Crypto prices, DeFi TVL, gas, threshold watches + DepegGuard stablecoin peg monitoring. Free tier, MCP-ready.",
- "server": {
-  "transport": "http",
-  "base_url": "https://digital-asset-mart.org",
-  "auth": {
-   "type": "bearer",
-   "key_env": "ONCHAINWATCH_API_KEY",
-   "free_key_signup": "https://digital-asset-mart.org/docs"
+  "name": "onchain-watch",
+  "description": "Crypto prices, Ethereum gas, stablecoin peg coverage and watch registration.",
+  "server": {
+    "transport": "streamable-http",
+    "base_url": "https://digital-asset-mart.org",
+    "auth": {
+      "type": "bearer",
+      "key_env": "ONCHAINWATCH_API_KEY",
+      "free_key_signup": "https://digital-asset-mart.org/docs"
+    },
+    "url": "https://digital-asset-mart.org/mcp"
+  },
+  "tools": [
+    {
+      "name": "ocw_prices",
+      "description": "Crypto prices + 24h change",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "string",
+            "default": "bitcoin,ethereum"
+          }
+        }
+      }
+    },
+    {
+      "name": "ocw_depeg_live",
+      "description": "Live stablecoin peg health (7 majors)",
+      "inputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "ocw_gas",
+      "description": "Ethereum gas fees",
+      "inputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "ocw_depeg_watch",
+      "description": "Register a depeg watch",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "max_deviation_pct": {
+            "type": "number",
+            "default": 0.5
+          }
+        },
+        "required": [
+          "email",
+          "symbol"
+        ]
+      }
+    }
+  ],
+  "tiers": {
+    "free": {
+      "calls": 50
+    },
+    "trader": {
+      "price_eur": 29,
+      "calls": 1000
+    },
+    "desk": {
+      "price_eur": 99,
+      "calls": 5000
+    }
   }
- },
- "tools": [
-  {
-   "name": "ocw_prices",
-   "method": "GET",
-   "path": "/v1/markets/prices",
-   "params": {
-    "ids": "bitcoin,ethereum",
-    "vs": "usd"
-   },
-   "description": "Real-time crypto prices + 24h change + market cap from CoinGecko"
-  },
-  {
-   "name": "ocw_global",
-   "method": "GET",
-   "path": "/v1/markets/global",
-   "description": "Total market cap, BTC/ETH dominance"
-  },
-  {
-   "name": "ocw_defi_tvl",
-   "method": "GET",
-   "path": "/v1/defi/tvl",
-   "params": {
-    "protocol": "curve"
-   },
-   "description": "Protocol TVL from DefiLlama"
-  },
-  {
-   "name": "ocw_stablecoins",
-   "method": "GET",
-   "path": "/v1/defi/stablecoins",
-   "description": "Stablecoin circulating supply + depeg monitoring"
-  },
-  {
-   "name": "ocw_gas",
-   "method": "GET",
-   "path": "/v1/onchain/gas",
-   "description": "Ethereum gas prices (slow/standard/fast)"
-  },
-  {
-   "name": "ocw_add_watch",
-   "method": "POST",
-   "path": "/v1/watches",
-   "params": {
-    "email": "you@x.com",
-    "symbol": "ethereum",
-    "condition": "below",
-    "threshold": 2500
-   },
-   "description": "Set price threshold alert"
-  },
-  {
-   "name": "ocw_depegs_live",
-   "method": "GET",
-   "path": "/v1/depegs/live",
-   "description": "Live stablecoin peg health (USDT/USDC/DAI/FRAX/USDe/FDUSD/PYUSD)"
-  },
-  {
-   "name": "ocw_depeg_watch",
-   "method": "POST",
-   "path": "/v1/depegs/watches",
-   "params": {
-    "email": "you@x.com",
-    "symbol": "USDE",
-    "max_deviation_pct": 0.5
-   },
-   "description": "Set a stablecoin depeg alert threshold"
-  },
-  {
-   "name": "ocw_depeg_feed",
-   "method": "GET",
-   "path": "/v1/depegs/feed",
-   "params": {
-    "email": "you@x.com"
-   },
-   "description": "Personalized depeg alert feed + history"
-  }
- ],
- "tiers": {
-  "free": {
-   "calls": 50
-  },
-  "trader": {
-   "price_eur": 29,
-   "calls": 1000
-  },
-  "desk": {
-   "price_eur": 99,
-   "calls": 5000
-  }
- }
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio, hashlib, json, os, re, secrets, socket, sqlite3, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -152,23 +153,36 @@ def eth_gas() -> dict:
 
 
 def depeg_status(stable_ids: list[str] | None = None) -> dict:
-    """Live peg health of major stablecoins (target $1.00) via CoinGecko."""
-    IDS = stable_ids or ["tether", "usd-coin", "dai", "frax", "ethena-usde", "first-digital-usd", "paypal-usd"]
-    raw = _cg_get("/simple/price", {"ids": ",".join(IDS), "vs_currencies": "usd"})
-    NAMES = {"tether": "USDT", "usd-coin": "USDC", "dai": "DAI", "frax": "FRAX",
+    """Live peg observations for the requested USD stablecoins."""
+    from http.client import HTTPException as HTTPClientError
+    ids = list(dict.fromkeys(stable_ids or ["tether", "usd-coin", "dai", "frax", "ethena-usde", "first-digital-usd", "paypal-usd"]))
+    names = {"tether": "USDT", "usd-coin": "USDC", "dai": "DAI", "frax": "FRAX",
              "ethena-usde": "USDe", "first-digital-usd": "FDUSD", "paypal-usd": "PYUSD"}
-    out = []
-    for cid, v in raw.items():
-        px = v.get("usd")
-        if px is None: continue
-        dev = (px - 1.0) * 100.0
-        out.append({"symbol": NAMES.get(cid, cid), "coin_id": cid, "price": px,
-                    "deviation_pct": round(dev, 3),
-                    "direction": "above_peg" if dev > 0 else "below_peg" if dev < 0 else "at_peg",
-                    "healthy": abs(dev) < 1.0})
+    try:
+        raw = _cg_get("/simple/price", {"ids": ",".join(ids), "vs_currencies": "usd"})
+    except (OSError, ValueError, HTTPClientError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    stables = []
+    missing = []
+    for cid in ids:
+        entry = raw.get(cid)
+        price = entry.get("usd") if isinstance(entry, dict) else None
+        if type(price) not in (int, float) or not math.isfinite(price) or price < 0:
+            missing.append(cid)
+            continue
+        deviation = (price - 1.0) * 100.0
+        stables.append({"symbol": names.get(cid, cid), "coin_id": cid, "price": price,
+                        "deviation_pct": round(deviation, 3),
+                        "direction": "above_peg" if deviation > 0 else "below_peg" if deviation < 0 else "at_peg",
+                        "healthy": abs(deviation) < 1.0})
     return {"assessed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "stables": sorted(out, key=lambda x: -abs(x["deviation_pct"])),
-            "unhealthy_count": sum(1 for x in out if not x["healthy"])}
+            "stables": sorted(stables, key=lambda stable: -abs(stable["deviation_pct"])),
+            "unhealthy_count": sum(1 for stable in stables if not stable["healthy"]) if stables else None,
+            "coverage": {"expected_count": len(ids), "observed_count": len(stables),
+                         "missing_coin_ids": missing,
+                         "status": "unavailable" if not stables else "partial" if missing else "complete"}}
 
 
 # ---- DB / metering --------------------------------------------------------
@@ -258,7 +272,7 @@ async def meter_mw(request, call_next):
     kr = getattr(request.state, "ocw_key", None)
     if kr is not None:
         incr(kr["key_hash"])
-        resp.headers["X-QuotaRemaining"] = str(max(0, remaining(kr["tier"], kr["key_hash"]) - 1))
+        resp.headers["X-QuotaRemaining"] = str(max(0, remaining(kr["tier"], kr["key_hash"])))
         resp.headers["X-OCW-Tier"] = kr["tier"]
     return resp
 
@@ -528,22 +542,13 @@ def home(): return (STATIC / "ocw_home.html").read_text()
 def docs(): return (STATIC / "ocw_docs.html").read_text()
 
 
-@app.get("/.well-known/mcp-manifest.json")
-def mcp_manifest():
-    return JSONResponse(content=json.loads((BASE_DIR / "sdks" / "mcp_manifest.json").read_text()))
 
 # ---- MCP streamable-HTTP transport (/mcp and /v1/mcp) ----
-import sys as _sys, ast
+import sys as _sys
 _sys.path.insert(0, "/home/hermes/apps/_shared")
-from mcp_transport import build_mcp_router, _proxy
-import urllib.request as _uq
+from mcp_transport import build_mcp_router, _proxy, format_tool_path
 
-def _mcp_selfkey():
-    req = _uq.Request("http://127.0.0.1:8805/keys/self-serve",
-        data=b'{"email":"mcp-proxy@internal"}', headers={"Content-Type":"application/json"}, method="POST")
-    return json.loads(_uq.urlopen(req, timeout=60).read())["data"]["api_key"]
 
-_MCP_PROXY_KEY = {"k": 'ocw_LSO_HJtZyjk77coae6E3zztH7ozFuKP1'}
 _MCP_PORT = 8805
 _MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.2.0', 'Crypto markets, DeFi TVL, gas, and stablecoin depeg alerts.')
 
@@ -558,35 +563,38 @@ _MCP_TOOL_TABLE = [
      "schema": {'type': 'object', 'properties': {'email': {'type': 'string'}, 'symbol': {'type': 'string'}, 'max_deviation_pct': {'type': 'number', 'default': 0.5}}, 'required': ['email', 'symbol']}, "body": {'email': '{email}', 'symbol': '{symbol}', 'max_deviation_pct': '{max_deviation_pct}'}},
 ]
 
-def _mcp_handler(tool, args):
+def _mcp_handler(tool, args, caller_key):
     props = (tool.get("schema") or {}).get("properties", {})
     filled = {k: v for k, v in args.items()}
     for k, spec_ in props.items():
         if k not in filled and isinstance(spec_, dict) and "default" in spec_:
             filled[k] = spec_["default"]
-    class _D(dict):
-        def __missing__(self,k): return ""
-    A=_D(filled)
-    path = tool["path"].format_map(A)
-    token = _MCP_PROXY_KEY["k"]
+    path = format_tool_path(tool["path"], filled)
     payload = None
     if tool["method"] == "POST" and tool["body"]:
-        payload = _smartparse({k: (v.format_map(_D(filled)) if isinstance(v, str) else v)
-                               for k, v in tool["body"].items()})
-    out = _proxy(f"http://127.0.0.1:{_MCP_PORT}", path, token=token, payload=payload)
+        email = filled.get("email")
+        symbol = filled.get("symbol")
+        threshold = filled.get("max_deviation_pct")
+        if not isinstance(email, str) or not email.strip() or not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("email and symbol are required")
+        if type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0:
+            raise ValueError("max_deviation_pct must be a nonnegative finite number")
+        payload = {"email": email, "symbol": symbol.strip(), "max_deviation_pct": threshold}
+    out = _proxy(f"http://127.0.0.1:{_MCP_PORT}", path, token=caller_key, payload=payload)
     return out.get("data", out) if isinstance(out, dict) else out
 
-_build_tools = [{"name": t["name"], "description": t["description"], "inputSchema": t["schema"],
-                 "handler": (lambda a, t=t: _mcp_handler(t, a))} for t in _MCP_TOOL_TABLE]
-app.include_router(build_mcp_router(_MCP_NAME, _MCP_VER, _MCP_DESC, _MCP_PORT, _build_tools))
 
-def _smartparse(d):
-    out={}
-    for k,v in d.items():
-        if isinstance(v,str):
-            try: out[k]=ast.literal_eval(v)
-            except Exception: out[k]=v
-        else: out[k]=v
+
+
+
+_build_tools = [{"name": t["name"], "description": t["description"], "inputSchema": t["schema"],
+                 "caller_bound": True, "handler": (lambda arguments, caller_key, t=t: _mcp_handler(t, arguments, caller_key))} for t in _MCP_TOOL_TABLE]
+app.include_router(build_mcp_router(
+    _MCP_NAME, _MCP_VER, _MCP_DESC, _MCP_PORT, _build_tools,
+    manifest=json.loads((BASE_DIR / "sdks" / "mcp_manifest.json").read_text()),
+))
+
+
 
 # ---- ownership proof files (Grok/Glama, static per Atlas) ----
 _GLAMA_JSON = '{"$schema":"https://glama.ai/mcp/schemas/connector.json","claim":"glama_claim_Q6AAcY25nPulVnvCOiu3KagUTXl2RU4E"}'
