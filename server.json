@@ -1,0 +1,34 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "org.digital-asset-mart/onchain-watch",
+  "description": "Crypto prices, Ethereum gas, and stablecoin peg monitoring MCP with watch registration.",
+  "title": "OnChain Watch",
+  "repository": {
+    "url": "https://github.com/Open-Agent-Utilities/onchainwatch-api",
+    "source": "github"
+  },
+  "version": "1.2.1",
+  "websiteUrl": "https://digital-asset-mart.org",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://digital-asset-mart.org/mcp",
+      "headers": [
+        {
+          "description": "Your API key as a Bearer token. Initialize and tools/list work without it, but tool calls need it. Free key: POST https://digital-asset-mart.org/keys/self-serve with a JSON body like {\"email\":\"you@example.com\"}",
+          "isRequired": true,
+          "value": "Bearer {api_key}",
+          "isSecret": true,
+          "variables": {
+            "api_key": {
+              "description": "API key for digital-asset-mart.org. Free tier available, no card needed.",
+              "isRequired": true,
+              "isSecret": true
+            }
+          },
+          "name": "Authorization"
+        }
+      ]
+    }
+  ]
+}
