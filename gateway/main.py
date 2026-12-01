@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio, hashlib, json, os, re, secrets, socket, sqlite3, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 import math
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -177,7 +178,7 @@ def depeg_status(stable_ids: list[str] | None = None) -> dict:
                         "deviation_pct": round(deviation, 3),
                         "direction": "above_peg" if deviation > 0 else "below_peg" if deviation < 0 else "at_peg",
                         "healthy": abs(deviation) < 1.0})
-    return {"assessed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    return {"assessed_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
             "stables": sorted(stables, key=lambda stable: -abs(stable["deviation_pct"])),
             "unhealthy_count": sum(1 for stable in stables if not stable["healthy"]) if stables else None,
             "coverage": {"expected_count": len(ids), "observed_count": len(stables),
@@ -201,7 +202,7 @@ conn = _conn  # alias
 conn = _conn  # compat alias (self-serve IP guard)
 
 def migrate():
-    with _conn() as c:
+    with closing(_conn()) as c, c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS api_keys(key_hash TEXT PRIMARY KEY, prefix TEXT, tier TEXT,
             created_utc TEXT, active INT DEFAULT 1, label TEXT DEFAULT '', email TEXT DEFAULT '');
@@ -217,6 +218,23 @@ def migrate():
         CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY AUTOINCREMENT, created_utc TEXT,
             source TEXT, external_id TEXT, tier TEXT, email TEXT, payload_json TEXT DEFAULT '{}');
         """)
+        c.isolation_level = None
+        c.execute("BEGIN IMMEDIATE")
+        # Existing email-only rows have no verified owner. Keep them unassigned.
+        columns = {
+            "watches": {"owner_key_hash": "TEXT"},
+            "depeg_watches": {"owner_key_hash": "TEXT", "last_assessed_at": "TEXT",
+                              "in_breach": "INTEGER NOT NULL DEFAULT 0"},
+            "depeg_alerts": {"owner_key_hash": "TEXT", "watch_id": "INTEGER", "assessed_at": "TEXT"},
+        }
+        for table, additions in columns.items():
+            present = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
+            for name, definition in additions.items():
+                if name not in present:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        c.execute("CREATE INDEX IF NOT EXISTS watches_owner ON watches(owner_key_hash, email, active)")
+        c.execute("CREATE INDEX IF NOT EXISTS depeg_watches_owner ON depeg_watches(owner_key_hash, email, active)")
+        c.execute("CREATE INDEX IF NOT EXISTS depeg_alerts_owner ON depeg_alerts(owner_key_hash, id)")
 migrate()
 
 def _h(x): return hashlib.sha256(x.encode()).hexdigest()
@@ -348,13 +366,17 @@ async def add_watch(request: Request, authpair: tuple = Depends(auth_dep)):
     email = (body.get("email") or "").strip().lower()
     symbol = (body.get("symbol") or "").strip().lower()
     cond = body.get("condition", "below")
-    threshold = float(body.get("threshold", 0))
-    if not email or not symbol or threshold <= 0:
+    try:
+        threshold = float(body.get("threshold", 0))
+    except (TypeError, ValueError, OverflowError):
+        threshold = math.nan
+    if not email or not symbol or not math.isfinite(threshold) or threshold <= 0:
         raise HTTPException(400, detail={"error": "need email + symbol + threshold"})
     if cond not in ("below", "above"): raise HTTPException(400, detail={"error": "cond must be below|above"})
-    with conn() as c:
-        c.execute("INSERT INTO watches(email,symbol,condition_op,threshold,created_utc) VALUES(?,?,?,?,datetime('now'))",
-                  (email, symbol, cond, threshold))
+    with closing(conn()) as c, c:
+        c.execute("""INSERT INTO watches(email,symbol,condition_op,threshold,created_utc,owner_key_hash)
+                     VALUES(?,?,?,?,datetime('now'),?)""",
+                  (email, symbol, cond, threshold, row["key_hash"]))
     return ok({"watch_added": True, "email": email, "symbol": symbol, "condition": cond, "threshold": threshold})
 
 @app.get("/v1/watches/check")
@@ -362,8 +384,11 @@ async def check_watches(request: Request, email: str = "", authpair: tuple = Dep
     row, rem = authpair; request.state.ocw_key = row
     if not email: raise HTTPException(400, detail={"error": "need ?email="})
     em_lower = email.strip().lower()
-    with conn() as c:
-        watches = c.execute("SELECT * FROM watches WHERE email=? AND active=1", (em_lower,)).fetchall()
+    with closing(conn()) as c:
+        watches = c.execute(
+            "SELECT symbol,condition_op,threshold FROM watches WHERE owner_key_hash=? AND email=? AND active=1",
+            (row["key_hash"], em_lower),
+        ).fetchall()
     if not watches: return ok({"watches": [], "message": "no active watches for this email"})
     symbols = list({w["symbol"] for w in watches})
     prices = await cached("cg:" + ",".join(symbols), 300, lambda: cg_prices(symbols))
@@ -485,48 +510,112 @@ async def depegs_live(request: Request, authpair: tuple = Depends(auth_dep)):
     data = await cached("depegs:live", 300, lambda: asyncio.to_thread(depeg_status))
     return ok(data, source="CoinGecko")
 
+def parse_depeg_threshold(value) -> float:
+    message = "max_deviation_pct must be a nonnegative finite number"
+    if isinstance(value, bool):
+        raise ValueError(message)
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError(message) from err
+    if not math.isfinite(threshold) or threshold < 0:
+        raise ValueError(message)
+    return threshold
+
+
 @app.post("/v1/depegs/watches")
 async def depegs_watch_add(request: Request, authpair: tuple = Depends(auth_dep)):
     row, rem = authpair; request.state.ocw_key = row
-    body = await request.json()
-    email = (body.get("email") or "").strip().lower()
-    symbol = (body.get("symbol") or "").upper()
-    max_dev = float(body.get("max_deviation_pct", 1.0))
-    if not email or not symbol: raise HTTPException(400, detail={"error": "need email + symbol"})
-    NAMES = {v: v for v in ("USDT","USDC","DAI","FRAX","USDE","FDUSD","PYUSD")}
-    if symbol not in NAMES: raise HTTPException(400, detail={"error": "unknown_symbol", "valid": list(NAMES)})
-    with conn() as c:
-        c.execute("INSERT INTO depeg_watches(email,symbol,max_dev_pct,created_utc) VALUES(?,?,?,datetime('now'))",
-                  (email, symbol, max_dev))
-    return ok({"depeg_watch_added": True, "email": email, "symbol": symbol, "max_deviation_pct": max_dev})
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, detail={"error": "invalid_json"})
+    if not isinstance(body, dict):
+        raise HTTPException(400, detail={"error": "need email + symbol"})
+    email = body.get("email")
+    symbol = body.get("symbol")
+    if not isinstance(email, str) or not email.strip() or not isinstance(symbol, str) or not symbol.strip():
+        raise HTTPException(400, detail={"error": "need email + symbol"})
+    email = email.strip().lower()
+    symbol = symbol.strip().upper()
+    try:
+        max_dev = parse_depeg_threshold(body.get("max_deviation_pct", 1.0))
+    except ValueError as err:
+        raise HTTPException(400, detail={"error": str(err)}) from err
+    names = ("USDT", "USDC", "DAI", "FRAX", "USDE", "FDUSD", "PYUSD")
+    if symbol not in names:
+        raise HTTPException(400, detail={"error": "unknown_symbol", "valid": list(names)})
+    watch_id = await asyncio.to_thread(register_depeg_watch, row["key_hash"], email, symbol, max_dev)
+    return ok({"depeg_watch_added": True, "watch_id": watch_id, "email": email,
+               "symbol": symbol, "max_deviation_pct": max_dev})
+
+
+def register_depeg_watch(owner_key_hash: str, email: str, symbol: str, threshold: float) -> int:
+    with closing(conn()) as c, c:
+        c.execute("BEGIN IMMEDIATE")
+        existing = c.execute(
+            """SELECT id FROM depeg_watches WHERE owner_key_hash=? AND email=? AND symbol=?
+               AND max_dev_pct=? AND active=1 ORDER BY id LIMIT 1""",
+            (owner_key_hash, email, symbol, threshold),
+        ).fetchone()
+        if existing:
+            return existing["id"]
+        watch = c.execute(
+            """INSERT INTO depeg_watches(email,symbol,max_dev_pct,created_utc,owner_key_hash)
+               VALUES(?,?,?,datetime('now'),?)""",
+            (email, symbol, threshold, owner_key_hash),
+        )
+        return watch.lastrowid
+
+
+def evaluate_depeg_watches(owner_key_hash: str, email: str | None, live: dict) -> dict:
+    observed_at = live["assessed_at"]
+    prices = {stable["symbol"].upper(): stable for stable in live["stables"]}
+    email_filter = "" if email is None else " AND email=?"
+    scope = (owner_key_hash,) if email is None else (owner_key_hash, email)
+    triggered_new = []
+    with closing(conn()) as c, c:
+        # Serialize updating the observation and recording its crossing.
+        c.execute("BEGIN IMMEDIATE")
+        watches = c.execute(
+            "SELECT * FROM depeg_watches WHERE owner_key_hash=? AND active=1" + email_filter, scope,
+        ).fetchall()
+        for watch in watches:
+            if watch["last_assessed_at"] and observed_at <= watch["last_assessed_at"]:
+                continue
+            current = prices.get(watch["symbol"])
+            if current is None:
+                c.execute("UPDATE depeg_watches SET last_assessed_at=? WHERE id=?", (observed_at, watch["id"]))
+                continue
+            in_breach = abs(current["deviation_pct"]) >= watch["max_dev_pct"]
+            c.execute("UPDATE depeg_watches SET last_assessed_at=?, in_breach=? WHERE id=?",
+                      (observed_at, in_breach, watch["id"]))
+            if in_breach and not watch["in_breach"]:
+                c.execute(
+                    """INSERT INTO depeg_alerts(email,symbol,price,dev_pct,direction,created_utc,
+                                                owner_key_hash,watch_id,assessed_at)
+                       VALUES(?,?,?,?,?,datetime('now'),?,?,?)""",
+                    (watch["email"], watch["symbol"], current["price"], current["deviation_pct"],
+                     current["direction"], owner_key_hash, watch["id"], observed_at),
+                )
+                triggered_new.append({"symbol": watch["symbol"], "price": current["price"],
+                                      "deviation_pct": current["deviation_pct"], "direction": current["direction"]})
+        history = [dict(record) for record in c.execute(
+            """SELECT symbol,price,dev_pct,direction,created_utc,assessed_at FROM depeg_alerts WHERE owner_key_hash=?"""
+            + email_filter + " ORDER BY id DESC LIMIT 25", scope,
+        )]
+    return {"email": email, "watches_evaluated": len(watches), "triggered_now": triggered_new,
+            "history": history, "live": live["stables"], "unhealthy_count": live["unhealthy_count"],
+            "coverage": live["coverage"]}
+
 
 @app.get("/v1/depegs/feed")
-async def depegs_feed(request: Request, email: str, authpair: tuple = Depends(auth_dep)):
+async def depegs_feed(request: Request, email: str | None = None, authpair: tuple = Depends(auth_dep)):
     row, rem = authpair; request.state.ocw_key = row
-    em = email.strip().lower()
-    # evaluate watches now, persist triggered, return merged feed
+    email = email.strip().lower() if email is not None else None
     live = await cached("depegs:live", 300, lambda: asyncio.to_thread(depeg_status))
-    px = {x["symbol"]: x for x in live["stables"]}
-    with conn() as c:
-        ws = c.execute("SELECT * FROM depeg_watches WHERE email=? AND active=1", (em,)).fetchall()
-        triggered_new = []
-        for w in ws:
-            cur = px.get(w["symbol"])
-            if not cur: continue
-            if abs(cur["deviation_pct"]) >= w["max_dev_pct"]:
-                c.execute("""INSERT INTO depeg_alerts(email,symbol,price,dev_pct,direction,created_utc)
-                             VALUES(?,?,?,?,?,datetime('now'))""",
-                          (em, w["symbol"], cur["price"], cur["deviation_pct"], cur["direction"]))
-                triggered_new.append({"symbol": w["symbol"], "price": cur["price"],
-                                      "deviation_pct": cur["deviation_pct"], "direction": cur["direction"]})
-        history = [dict(r) for r in c.execute(
-            "SELECT symbol,price,dev_pct,direction,created_utc FROM depeg_alerts WHERE email=? ORDER BY id DESC LIMIT 25",
-            (em,)).fetchall()]
-    seen_now = {t["symbol"] for t in triggered_new}
-    return ok({"email": em, "watches_evaluated": len(ws), "triggered_now": triggered_new,
-               "history": history,
-               "live": live["stables"],
-               "unhealthy_count": live["unhealthy_count"]})
+    result = await asyncio.to_thread(evaluate_depeg_watches, row["key_hash"], email, live)
+    return ok(result)
 
 @app.get("/bundle", response_class=HTMLResponse, include_in_schema=False)
 def bundle_page(): return (STATIC / "bundle.html").read_text()
@@ -577,9 +666,9 @@ def _mcp_handler(tool, args, caller_key):
         threshold = filled.get("max_deviation_pct")
         if not isinstance(email, str) or not email.strip() or not isinstance(symbol, str) or not symbol.strip():
             raise ValueError("email and symbol are required")
-        if type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0:
-            raise ValueError("max_deviation_pct must be a nonnegative finite number")
-        payload = {"email": email, "symbol": symbol.strip(), "max_deviation_pct": threshold}
+        if type(threshold) not in (int, float):
+            raise ValueError("max_deviation_pct must be a number")
+        payload = {"email": email, "symbol": symbol.strip(), "max_deviation_pct": parse_depeg_threshold(threshold)}
     out = _proxy(f"http://127.0.0.1:{_MCP_PORT}", path, token=caller_key, payload=payload)
     return out.get("data", out) if isinstance(out, dict) else out
 

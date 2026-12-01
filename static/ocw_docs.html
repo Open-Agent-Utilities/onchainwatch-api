@@ -39,7 +39,10 @@ b.disabled=false;b.textContent='Get my key';}
 <p><span class="method">GET</span> <b>/v1/defi/stablecoins</b> — Stablecoin circulating supply + depeg monitoring data.</p>
 <p><span class="method">GET</span> <b>/v1/onchain/gas</b> — Ethereum gas prices (slow/standard/fast/fastest).</p>
 <p><span class="method">POST</span> <b>/v1/watches</b> — Body <code>{"email":"…","symbol":"ethereum","condition":"below","threshold":2500}</code>.</p>
-<p><span class="method">GET</span> <b>/v1/watches/check?email=…</b> — Check triggered alerts for this email.</p>
+<p><span class="method">GET</span> <b>/v1/watches/check?email=…</b> — Check your key’s price watches for this email.</p>
+<p><span class="method">POST</span> <b>/v1/depegs/watches</b> — Register a stablecoin watch using <code>{"email":"…","symbol":"USDC","max_deviation_pct":0.5}</code>. The watch belongs to the bearer key used to create it. Retrying the same registration returns its existing watch ID.</p>
+<p><span class="method">GET</span> <b>/v1/depegs/feed</b> — Evaluate your key’s depeg watches. Pass <code>?email=…</code> to filter the result. A new alert is recorded when a watch first meets its threshold or meets it again after an observed recovery. Polling again during the same breach does not create another alert. Missing prices are shown in coverage and leave the last known watch state in place.</p>
+<p>Re-register watches created before key ownership was introduced. Legacy email-only watches and alerts cannot be retrieved by email. When switching to a new key, register its watches again.</p>
 
 <h2>Auth</h2><pre>Authorization: Bearer ocw_YOUR_KEY</pre>
 
