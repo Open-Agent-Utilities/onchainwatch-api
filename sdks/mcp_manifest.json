@@ -1,6 +1,6 @@
 {
   "name": "onchain-watch",
-  "description": "Crypto prices, Ethereum gas, and stablecoin watch registration, evaluation, and replay.",
+  "description": "Crypto prices, Ethereum gas, and stablecoin watch registration, evaluation, and replay. Owner-scoped watch status and coverage.",
   "server": {
     "transport": "streamable-http",
     "base_url": "https://digital-asset-mart.org",
@@ -12,6 +12,33 @@
     "url": "https://digital-asset-mart.org/mcp"
   },
   "tools": [
+    {
+      "name": "ocw_depeg_watch_status",
+      "description": "Read one owned depeg watch, its stored coverage and recent transition references.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "watch_id": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "title": "Watch Id",
+            "type": "integer"
+          },
+          "event_limit": {
+            "default": 10,
+            "maximum": 25,
+            "minimum": 1,
+            "title": "Event Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "watch_id"
+        ],
+        "title": "Request",
+        "type": "object"
+      }
+    },
     {
       "name": "ocw_prices",
       "description": "Crypto prices + 24h change",

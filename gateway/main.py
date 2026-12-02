@@ -735,9 +735,13 @@ from mcp_transport import build_mcp_router, _proxy, format_tool_path
 
 
 _MCP_PORT = 8805
-_MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.4.0', 'Crypto prices, Ethereum gas, and stablecoin watch registration, evaluation, and replay.')
+_MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.6.0', 'Crypto prices, Ethereum gas, and stablecoin watch registration, evaluation, and replay. Owner-scoped watch status and coverage.')
+
+from _shared_mirror import watch_status
 
 _MCP_TOOL_TABLE = [
+    {"name": "ocw_depeg_watch_status", "description": watch_status.DESCRIPTION, "method": "POST",
+     "path": "/v1/depegs/watches/status", "schema": watch_status.SCHEMA, "body": True},
     {"name": 'ocw_prices', "description": 'Crypto prices + 24h change', "method": 'GET', "path": '/v1/markets/prices?ids={ids}',
      "schema": {'type': 'object', 'properties': {'ids': {'type': 'string', 'default': 'bitcoin,ethereum'}}}, "body": None},
     {"name": 'ocw_depeg_live', "description": 'Live stablecoin peg health (7 majors)', "method": 'GET', "path": '/v1/depegs/live',
@@ -782,7 +786,9 @@ def _mcp_handler(tool, args, caller_key):
         if type(limit) is not int or not 1 <= limit <= DEPEG_EVENTS_MAX:
             raise ValueError("Invalid limit")
         path += "?" + urllib.parse.urlencode(filled)
-    if tool["method"] == "POST" and tool["body"]:
+    if tool["body"] is True:
+        payload = filled
+    elif tool["method"] == "POST" and tool["body"]:
         email = filled.get("email")
         symbol = filled.get("symbol")
         threshold = filled.get("max_deviation_pct")
@@ -824,3 +830,12 @@ _sse.path.insert(0, "/home/hermes/apps/_shared")
 from seo import mount_seo_routes as _msr, audit_pages as _audp
 _SEO_INFO = _msr(app, 'onchainwatch')
 
+
+@app.post("/v1/depegs/watches/status", description=watch_status.DESCRIPTION)
+async def depeg_watch_status(request: Request, body: watch_status.Request, authpair: tuple = Depends(auth_dep)):
+    row, _ = authpair
+    result = await asyncio.to_thread(watch_status.read, conn, row["key_hash"], body.watch_id, body.event_limit)
+    if result is None:
+        raise HTTPException(404, detail="Watch not found.")
+    request.state.ocw_key = row
+    return ok(result)
