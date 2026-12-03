@@ -2,12 +2,15 @@
 
 Crypto market & DeFi monitoring API: prices, TVL, ETH gas, threshold watches + DepegGuard stablecoin peg alerts.
 
-**Live instance:** https://digital-asset-mart.org (free tier: POST `/keys/self-serve` with an email → bearer key, no card)
+**Live instance:** https://digital-asset-mart.org (free tier: email-verified free key, no card)
 
 ## Quick start
 ```bash
-# free key
+# Request a one-time email code and save data.challenge_id.
 curl -X POST https://digital-asset-mart.org/keys/self-serve -H 'Content-Type: application/json' -d '{"email":"you@example.com"}'
+# Confirm with the returned challenge ID and the code from your mailbox.
+curl -X POST https://digital-asset-mart.org/keys/self-serve/confirm -H 'Content-Type: application/json' \
+  -d '{"challenge_id":"CHALLENGE_ID","code":"EMAIL_CODE"}'
 
 # MCP endpoint (streamable-HTTP JSON-RPC: initialize / tools/list / tools/call)
 curl -X POST https://digital-asset-mart.org/mcp -H 'Content-Type: application/json' \
@@ -18,7 +21,7 @@ curl -X POST https://digital-asset-mart.org/mcp -H 'Content-Type: application/js
 
 [Setup for Codex, VS Code, and GitHub Copilot](docs/mcp-install.md).
 
-Request a free product key using the Quick start command above. Set the environment variable `ONCHAIN_WATCH_MCP_API_KEY` to the returned `data.api_key` value.
+Request a free product key using both signup steps above. Set the environment variable `ONCHAIN_WATCH_MCP_API_KEY` to the returned `data.api_key` value.
 
 For Claude Code, merge this entry into your project's `.mcp.json` and launch the client from that environment.
 

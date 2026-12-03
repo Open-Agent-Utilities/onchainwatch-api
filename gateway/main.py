@@ -21,13 +21,18 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET","PO
 
 # ---- branding ----
 import sys as _sb
-_sb.path.insert(0, "/home/hermes/apps/_shared")
+_RUNTIME = Path(__file__).resolve().parents[2] / "_shared"
+if not _RUNTIME.is_dir():
+    _RUNTIME = Path(__file__).resolve().parent / "_runtime"
+_sb.path.insert(0, str(_RUNTIME))
 from branding import mount_brand_routes
+import quota_admission, stripe_checkout
+from gateway_guard import require_admin
 mount_brand_routes(app, 'onchainwatch')
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DB_PATH = os.environ.get("OCW_DB_PATH", str(BASE_DIR / "data" / "onchainwatch.db"))
-ADMIN_USER = "ocwadmin"; ADMIN_PASS = os.environ.get("OCW_ADMIN_PASS", "OnChain-adm1n-2026")
+ADMIN_USER = "ocwadmin"; ADMIN_PASS = os.environ.get("OCW_ADMIN_PASS", "")
 UA = {"User-Agent": "Mozilla/5.0 (compatible; OnChainWatch/1.0; +https://digital-asset-mart.org)"}
 
 INGEST_TOKEN_FILE = BASE_DIR / "data" / "ingest_token.txt"
@@ -36,7 +41,9 @@ if not INGEST_TOKEN_FILE.exists():
     INGEST_TOKEN_FILE.write_text("ocw-" + secrets.token_urlsafe(16))
 _INGEST_TOKEN = INGEST_TOKEN_FILE.read_text().strip()
 
-TIERS = {"free": {"monthly_quota": 50}, "trader": {"monthly_quota": 1000}, "desk": {"monthly_quota": 5000}}
+TIERS = {"free": {"monthly_quota": 50, "max_symbols": 5},
+         "trader": {"monthly_quota": 1000, "max_symbols": 12},
+         "desk": {"monthly_quota": 5000, "max_symbols": 50}}
 TIER_PRICES_EUR = {"trader": 29, "desk": 99}
 
 CG_BASE = "https://api.coingecko.com/api/v3"
@@ -66,11 +73,11 @@ def http_get(url, timeout=20):
     return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout).read()
 
 
-def _cg_get(path: str, params: dict = {}) -> object:
+def _cg_get(path: str, params: dict = {}, *, parse_float=float) -> object:
     qs = urllib.parse.urlencode(params) if params else ""
     url = CG_BASE + path + (("?" + qs) if qs else "")
     raw = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=25).read()
-    return json.loads(raw)
+    return json.loads(raw, parse_float=parse_float)
 
 def _dl_get(path: str) -> object:
     raw = urllib.request.urlopen(urllib.request.Request(DL_BASE + path, headers=UA), timeout=25).read()
@@ -91,6 +98,11 @@ def cg_prices(ids: list[str], vs: str = "usd") -> list[dict]:
     return [{"id": k, "price": v.get(vs), "change_24h": v.get(f"{vs}_24h_change"),
              "market_cap": v.get(f"{vs}_market_cap")} for k, v in j.items()]
 
+
+async def cached_prices(ids, currency):
+    coin_ids = sorted(set(ids))
+    key = f"cg:prices:{currency}:{','.join(coin_ids)}"
+    return await cached(key, 300, lambda: asyncio.to_thread(cg_prices, coin_ids, currency))
 def cg_global() -> dict:
     j = _cg_get("/global")
     d = j.get("data", {})
@@ -153,6 +165,30 @@ def eth_gas() -> dict:
             "block": int(blk, 16)}
 
 
+from _shared_mirror import peg_math, scheduled_watch, watch_status
+
+
+def _quote_time(value, checked):
+    if type(value) is not int:
+        return None, "source_time_missing"
+    try:
+        observed = datetime.fromtimestamp(value, timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None, "source_time_invalid"
+    age = checked - observed
+    if age.total_seconds() < 0:
+        return None, "source_time_invalid"
+    if age > watch_status.FRESHNESS:
+        return None, "stale_quote"
+    return observed.isoformat(timespec="microseconds"), None
+
+
+def _depeg_coverage(stables, missing):
+    return {"expected_count": len(stables) + len(missing), "observed_count": len(stables),
+            "missing_coin_ids": list(missing), "missing_reasons": missing,
+            "status": "unavailable" if not stables else "partial" if missing else "complete"}
+
+
 def depeg_status(stable_ids: list[str] | None = None) -> dict:
     """Live peg observations for the requested USD stablecoins."""
     from http.client import HTTPException as HTTPClientError
@@ -160,30 +196,55 @@ def depeg_status(stable_ids: list[str] | None = None) -> dict:
     names = {"tether": "USDT", "usd-coin": "USDC", "dai": "DAI", "frax": "FRAX",
              "ethena-usde": "USDe", "first-digital-usd": "FDUSD", "paypal-usd": "PYUSD"}
     try:
-        raw = _cg_get("/simple/price", {"ids": ",".join(ids), "vs_currencies": "usd"})
+        raw = _cg_get("/simple/price", {"ids": ",".join(ids), "vs_currencies": "usd",
+                      "include_last_updated_at": "true"}, parse_float=peg_math.Decimal)
     except (OSError, ValueError, HTTPClientError):
         raw = {}
     if not isinstance(raw, dict):
         raw = {}
+    checked = datetime.now(timezone.utc)
     stables = []
-    missing = []
+    missing = {}
     for cid in ids:
         entry = raw.get(cid)
         price = entry.get("usd") if isinstance(entry, dict) else None
-        if type(price) not in (int, float) or not math.isfinite(price) or price < 0:
-            missing.append(cid)
+        if type(price) not in (int, float, peg_math.Decimal) or not math.isfinite(price) or price <= 0:
+            missing[cid] = "quote_unavailable"
             continue
-        deviation = (price - 1.0) * 100.0
-        stables.append({"symbol": names.get(cid, cid), "coin_id": cid, "price": price,
-                        "deviation_pct": round(deviation, 3),
+        observed, reason = _quote_time(entry.get("last_updated_at"), checked)
+        if observed is None:
+            missing[cid] = reason
+            continue
+        deviation = peg_math.deviation(price)
+        healthy = abs(deviation) < peg_math.SNAPSHOT_THRESHOLD
+        stables.append({"symbol": names.get(cid, cid), "coin_id": cid, "price": float(price), "price_decimal": str(price),
+                        "deviation_pct": float(deviation), "observed_at": observed,
                         "direction": "above_peg" if deviation > 0 else "below_peg" if deviation < 0 else "at_peg",
-                        "healthy": abs(deviation) < 1.0})
-    return {"assessed_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                        "healthy": healthy, "snapshot_threshold_pct": float(peg_math.SNAPSHOT_THRESHOLD),
+                        "snapshot_state": "within_band" if healthy else "outside_band"})
+    stamp = checked.isoformat(timespec="microseconds")
+    return {"assessed_at": stamp, "checked_at": stamp,
+            "snapshot_threshold_pct": float(peg_math.SNAPSHOT_THRESHOLD),
             "stables": sorted(stables, key=lambda stable: -abs(stable["deviation_pct"])),
             "unhealthy_count": sum(1 for stable in stables if not stable["healthy"]) if stables else None,
-            "coverage": {"expected_count": len(ids), "observed_count": len(stables),
-                         "missing_coin_ids": missing,
-                         "status": "unavailable" if not stables else "partial" if missing else "complete"}}
+            "coverage": _depeg_coverage(stables, missing)}
+
+
+def current_depeg_sample(live, *, now=None):
+    """Remove prices that became stale while the sample was cached."""
+    now = now or datetime.now(timezone.utc)
+    stables, expired = [], {}
+    for stable in live["stables"]:
+        observed = watch_status._timestamp(stable["observed_at"])
+        if observed is not None and 0 <= (now - observed).total_seconds() <= watch_status.FRESHNESS.total_seconds():
+            stables.append(stable)
+        else:
+            expired[stable["coin_id"]] = "stale_quote"
+    if not expired:
+        return live
+    return {**live, "assessed_at": now.isoformat(timespec="microseconds"), "stables": stables,
+            "unhealthy_count": sum(1 for stable in stables if not stable["healthy"]) if stables else None,
+            "coverage": _depeg_coverage(stables, {**live["coverage"]["missing_reasons"], **expired})}
 
 
 # ---- DB / metering --------------------------------------------------------
@@ -223,12 +284,12 @@ def migrate():
         # Existing email-only rows have no verified owner. Keep them unassigned.
         columns = {
             "watches": {"owner_key_hash": "TEXT"},
-            "depeg_watches": {"owner_key_hash": "TEXT", "last_assessed_at": "TEXT",
+            "depeg_watches": {"owner_key_hash": "TEXT", "last_assessed_at": "TEXT", "last_source_observed_at": "TEXT",
                               "in_breach": "INTEGER NOT NULL DEFAULT 0",
-                              "coverage_missing": "INTEGER NOT NULL DEFAULT 0"},
+                              "coverage_missing": "INTEGER NOT NULL DEFAULT 0", "public_ref": "TEXT"},
             "depeg_alerts": {"owner_key_hash": "TEXT", "watch_id": "INTEGER", "assessed_at": "TEXT",
                              "event_owner_key_hash": "TEXT", "event_ref": "TEXT", "event_type": "TEXT",
-                             "threshold_pct": "REAL"},
+                             "threshold_pct": "REAL", "source_observed_at": "TEXT"},
         }
         for table, additions in columns.items():
             present = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
@@ -237,6 +298,7 @@ def migrate():
                     c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
         c.execute("CREATE INDEX IF NOT EXISTS watches_owner ON watches(owner_key_hash, email, active)")
         c.execute("CREATE INDEX IF NOT EXISTS depeg_watches_owner ON depeg_watches(owner_key_hash, email, active)")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS depeg_watch_ref ON depeg_watches(public_ref) WHERE public_ref IS NOT NULL")
         c.execute("CREATE INDEX IF NOT EXISTS depeg_alerts_owner ON depeg_alerts(owner_key_hash, id)")
         c.execute("CREATE INDEX IF NOT EXISTS depeg_events_owner ON depeg_alerts(event_owner_key_hash, id)")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS depeg_events_ref ON depeg_alerts(event_ref) WHERE event_ref IS NOT NULL")
@@ -256,7 +318,15 @@ def migrate():
                 )
             WHERE owner_key_hash IS NOT NULL AND owner_key_hash <> '' AND event_ref IS NULL
         """)
+        quota_admission.initialize(c)
+        stripe_checkout.initialize(c)
 migrate()
+
+from verified_free_keys import VerifiedFreeKeys
+_verified_keys = VerifiedFreeKeys(DB_PATH, "ocw_", legacy_adoption_enabled=True)
+_verified_keys.initialize()
+with closing(conn()) as _schedule_db, _schedule_db:
+    scheduled_watch.migrate(_schedule_db)
 
 def _h(x): return hashlib.sha256(x.encode()).hexdigest()
 def _month():
@@ -270,8 +340,8 @@ def issue_key(tier, label="", email=""):
     return raw
 
 def lookup_key(raw):
-    with closing(_conn()) as c:
-        return c.execute("SELECT key_hash,tier,active FROM api_keys WHERE key_hash=?", (_h(raw),)).fetchone()
+    return _verified_keys.lookup(raw)
+
 
 def usage(kh):
     with closing(_conn()) as c:
@@ -294,28 +364,27 @@ def record_inv(source, ext, tier, email, payload={}):
 def invoice_seen(ext):
     return _conn().execute("SELECT 1 FROM invoices WHERE external_id=?", (ext,)).fetchone() is not None
 
-async def auth_dep(authorization: str | None = Header(default=None)):
+def accepted_key(authorization):
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(401, detail={"error": "missing_api_key",
-            "free_key": "POST /keys/self-serve with {email}"})
-    row = lookup_key(authorization.split(None, 1)[1].strip())
+        raise HTTPException(401, detail={"error": "missing_api_key", **_KEY_SIGNUP_HELP})
+    row = lookup_key(authorization.partition(" ")[2].strip())
     if row is None: raise HTTPException(401, detail={"error": "invalid_api_key"})
     if not row["active"]: raise HTTPException(403, detail={"error": "key_disabled"})
-    rem = remaining(row["tier"], row["key_hash"])
-    if rem <= 0:
+    return row
+
+
+async def auth_dep(request: Request, authorization: str | None = Header(default=None)):
+    row = accepted_key(authorization)
+    hold = quota_admission.admit(conn, row["key_hash"], TIERS[row["tier"]]["monthly_quota"])
+    if hold is None:
         raise HTTPException(429, detail={"error": "quota_exceeded",
             "upgrade": "https://digital-asset-mart.org/#pricing"})
-    return row, rem
+    request.state.quota_hold = hold
+    return row, hold.prior_remaining
 
 @app.middleware("http")
 async def meter_mw(request, call_next):
-    resp = await call_next(request)
-    kr = getattr(request.state, "ocw_key", None)
-    if kr is not None:
-        incr(kr["key_hash"])
-        resp.headers["X-QuotaRemaining"] = str(max(0, remaining(kr["tier"], kr["key_hash"])))
-        resp.headers["X-OCW-Tier"] = kr["tier"]
-    return resp
+    return await quota_admission.metered(request, call_next, conn, "ocw_key", tier_header="X-OCW-Tier")
 
 def ok(data, **meta): return {"ok": True, "data": data, "meta": meta or {}}
 
@@ -343,9 +412,18 @@ async def market_prices(request: Request, ids: str = "bitcoin,ethereum,solana",
                         vs: str = "usd", authpair: tuple = Depends(auth_dep)):
     row, rem = authpair
     request.state.ocw_key = row
-    coin_ids = [s.strip().lower() for s in ids.split(",")][:12 if row["tier"] != "free" else 5]
-    data = await cached("cg:" + ",".join(coin_ids), 300, lambda: cg_prices(coin_ids, vs))
-    return ok({"prices": data, "currency": vs, "source": "CoinGecko"})
+    coin_ids = list(dict.fromkeys(part.strip().lower() for part in ids.split(",") if part.strip()))
+    currency = vs.strip().lower()
+    if not coin_ids or not all(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", coin) for coin in coin_ids):
+        raise HTTPException(422, detail={"error": "invalid_coin_ids"})
+    if not re.fullmatch(r"[a-z0-9]{2,12}", currency):
+        raise HTTPException(422, detail={"error": "invalid_currency"})
+    maximum = TIERS[row["tier"]]["max_symbols"]
+    if len(coin_ids) > maximum:
+        raise HTTPException(422, detail={"error": "too_many_coin_ids", "max_symbols": maximum})
+    data = await cached_prices(coin_ids, currency)
+    return ok({"prices": data, "currency": currency, "source": "CoinGecko"})
+
 
 @app.get("/v1/markets/global")
 async def market_global(request: Request, authpair: tuple = Depends(auth_dep)):
@@ -413,8 +491,10 @@ async def check_watches(request: Request, email: str = "", authpair: tuple = Dep
             (row["key_hash"], em_lower),
         ).fetchall()
     if not watches: return ok({"watches": [], "message": "no active watches for this email"})
-    symbols = list({w["symbol"] for w in watches})
-    prices = await cached("cg:" + ",".join(symbols), 300, lambda: cg_prices(symbols))
+    symbols = sorted({w["symbol"] for w in watches})
+    prices = []
+    for offset in range(0, len(symbols), 50):
+        prices.extend(await cached_prices(symbols[offset:offset + 50], "usd"))
     price_map = {p["id"]: p["price"] for p in prices if p.get("price")}
     triggered = []
     for w in watches:
@@ -427,18 +507,8 @@ async def check_watches(request: Request, email: str = "", authpair: tuple = Dep
                "triggered": [t for t in triggered if t["triggered"]],
                "all_watches": triggered})
 
-@app.post("/keys/self-serve")
-async def self_serve(request: Request):
-    _selfserve_ip_guard(request, conn() if callable(conn) else conn)
-    try: body = await request.json()
-    except Exception: body = {}
-    email = (body.get("email") or "").strip().lower()
-    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
-        raise HTTPException(400, detail={"error": "invalid_email"})
-    key = issue_key(tier="free", label=f"self-serve:{email}", email=email)
-    record_inv(source="comp", ext=f"free:{email}", tier="free", email=email, payload={})
-    return {"ok": True, "data": {"api_key": key, "tier": "free",
-        "quota": TIERS["free"]["monthly_quota"], "docs": "https://digital-asset-mart.org/docs"}}
+from verified_signup_routes import signup_router
+app.include_router(signup_router(_verified_keys, "onchainwatch"))
 
 @app.post("/checkout/{tier}")
 async def checkout(tier: str):
@@ -448,11 +518,12 @@ async def checkout(tier: str):
     sk = os.environ.get("STRIPE_SECRET_KEY", "")
     names = {"trader": "OnChain Watch Trader", "desk": "OnChain Watch Desk"}
     desc = {"trader": "1,000 calls/mo, 12 symbols per request, watchlists",
-            "desk": "5,000 calls/mo, 50+ symbols, DefiLlama deep dive, priority cache"}
+            "desk": "5,000 calls/mo, up to 50 symbols per request, DefiLlama protocol data"}
     form = {"mode": "subscription",
         "success_url": "https://digital-asset-mart.org/thanks?session_id={CHECKOUT_SESSION_ID}",
         "cancel_url": "https://digital-asset-mart.org/#pricing",
         "client_reference_id": tier,
+        "metadata[oa_product]": "onchainwatch",
         "line_items[0][quantity]": "1",
         "line_items[0][price_data][currency]": "eur",
         "line_items[0][price_data][unit_amount]": str(amt*100),
@@ -471,55 +542,22 @@ async def pay_redirect(tier: str):
     j = await checkout(tier)
     return RedirectResponse(j["data"]["checkout_url"], status_code=303)
 
+_CHECKOUT_AMOUNTS = {tier: euros * 100 for tier, euros in TIER_PRICES_EUR.items()}
+
 @app.get("/thanks", response_class=HTMLResponse)
-async def thanks(request: Request, session_id: str = ""):
-    sk = os.environ.get("STRIPE_SECRET_KEY", "")
-    if session_id and sk:
-        import httpx as _hx
-        async with _hx.AsyncClient(timeout=30) as cli:
-            r = await cli.get(f"https://api.stripe.com/v1/checkout/sessions/{session_id}",
-                              headers={"Authorization": f"Bearer {sk}"})
-        if r.status_code == 200:
-            sess = r.json()
-            if sess.get("payment_status") == "paid":
-                email = (sess.get("customer_details") or {}).get("email", "")
-                tier = sess.get("client_reference_id", "trader")
-                key = issue_key(tier=tier, label=f"stripe:{sess['id']}", email=email)
-                record_inv(source="stripe", ext=sess["id"], tier=tier, email=email, payload={**sess, "_issued_key": key})
-                import html as _h
-                return (f"<h2>You're in! 🚀</h2><p>Tier: <b>{_h.escape(tier)}</b></p>"
-                        f"<p>Your API key:</p><pre style='font-size:18px'>{_h.escape(key)}</pre>"
-                        f"<p>Docs: <a href='/docs'>digital-asset-mart.org/docs</a></p>")
-    return "<h2>Thanks!</h2><p>Key delivery in progress. Email support@digital-asset-mart.org if nothing in 10 min.</p>"
+async def thanks(session_id: str = ""):
+    return await stripe_checkout.thank_you(conn, "onchainwatch", _CHECKOUT_AMOUNTS, "ocw_",
+        "email", session_id, os.environ.get("STRIPE_SECRET_KEY", ""),
+        '<p>If you already saved your key, keep using it. Contact support@market-insight-global.com for order assistance.</p>')
 
 @app.post("/webhooks/stripe")
 async def stripe_webhook(request: Request):
-    import hashlib, hmac as _hm
-    payload = await request.body()
-    sig = request.headers.get("Stripe-Signature", "")
-    secret = os.environ.get("OCW_STRIPE_WEBHOOK_SECRET", "")
-    if secret and sig:
-        parts = dict(p.split("=", 1) for p in sig.split(",") if "=" in p)
-        calc = _hm.new(secret.encode(), f"{parts.get('t','')}.".encode() + payload, hashlib.sha256).hexdigest()
-        if not _hm.compare_digest(calc, parts.get("v1", "")):
-            return JSONResponse(status_code=400, content={"ok": False, "error": "bad_signature"})
-    try: ev = json.loads(payload)
-    except Exception: return JSONResponse(status_code=400, content={"ok": False, "error": "bad_json"})
-    et = ev.get("type", ""); ob = (ev.get("data") or {}).get("object") or {}
-    if et == "checkout.session.completed" and ob.get("payment_status") == "paid":
-        ext = ob.get("id", "")
-        if invoice_seen(ext): return {"ok": True, "data": {"duplicate": True}}
-        email = (ob.get("customer_details") or {}).get("email", "")
-        tier = ob.get("client_reference_id", "trader")
-        key = issue_key(tier=tier, label=f"stripe:{ext}", email=email)
-        record_inv(source="stripe", ext=ext, tier=tier, email=email, payload={**ob, "_issued_key": key})
-        print(f"[billing] OnChainWatch PAID {tier} by {email}", flush=True)
-    return {"ok": True, "data": {"ignored": et}}
+    event = await stripe_checkout.read_event(request, os.environ.get("OCW_STRIPE_WEBHOOK_SECRET", ""))
+    return await asyncio.to_thread(stripe_checkout.webhook_reply, event, conn, "onchainwatch", _CHECKOUT_AMOUNTS)
 
 @app.get("/admin/stats", include_in_schema=False)
 async def admin_stats(creds: HTTPBasicCredentials | None = Depends(HTTPBasic(auto_error=False))):
-    if creds is None or not (creds.username == ADMIN_USER and creds.password == ADMIN_PASS):
-        raise HTTPException(401, detail={"error": "admin_auth_required"}, headers={"WWW-Authenticate": "Basic realm=ocw-admin"})
+    require_admin(creds, ADMIN_USER, ADMIN_PASS)
     with conn() as c:
         return ok({"paid": c.execute("SELECT COUNT(*) c FROM invoices WHERE source='stripe'").fetchone()["c"],
                    "active_keys": c.execute("SELECT COUNT(*) c FROM api_keys WHERE active=1").fetchone()["c"],
@@ -531,7 +569,7 @@ async def admin_stats(creds: HTTPBasicCredentials | None = Depends(HTTPBasic(aut
 async def depegs_live(request: Request, authpair: tuple = Depends(auth_dep)):
     row, rem = authpair; request.state.ocw_key = row
     data = await cached("depegs:live", 300, lambda: asyncio.to_thread(depeg_status))
-    return ok(data, source="CoinGecko")
+    return ok(current_depeg_sample(data), source="CoinGecko")
 
 def parse_depeg_threshold(value) -> float:
     message = "max_deviation_pct must be a nonnegative finite number"
@@ -562,33 +600,40 @@ async def depegs_watch_add(request: Request, authpair: tuple = Depends(auth_dep)
     email = email.strip().lower()
     symbol = symbol.strip().upper()
     try:
-        max_dev = parse_depeg_threshold(body.get("max_deviation_pct", 1.0))
+        max_dev = parse_depeg_threshold(body.get("max_deviation_pct", peg_math.NEW_WATCH_THRESHOLD))
     except ValueError as err:
         raise HTTPException(400, detail={"error": str(err)}) from err
     names = ("USDT", "USDC", "DAI", "FRAX", "USDE", "FDUSD", "PYUSD")
     if symbol not in names:
         raise HTTPException(400, detail={"error": "unknown_symbol", "valid": list(names)})
-    watch_id = await asyncio.to_thread(register_depeg_watch, row["key_hash"], email, symbol, max_dev)
-    return ok({"depeg_watch_added": True, "watch_id": watch_id, "email": email,
-               "symbol": symbol, "max_deviation_pct": max_dev})
+    watch_id, created = await asyncio.to_thread(_register_depeg_watch_outcome, row["key_hash"], email, symbol, max_dev)
+    return ok({"depeg_watch_added": created, "watch_id": watch_id, "email": email,
+               "registration_status": "created" if created else "existing",
+               "email_role": "watch_filter", "symbol": symbol, "max_deviation_pct": max_dev})
 
 
-def register_depeg_watch(owner_key_hash: str, email: str, symbol: str, threshold: float) -> int:
+def register_depeg_watch(owner_key_hash: str, email: str, symbol: str, threshold: float) -> int | str:
+    watch_id, _ = _register_depeg_watch_outcome(owner_key_hash, email, symbol, threshold)
+    return watch_id
+
+
+def _register_depeg_watch_outcome(owner_key_hash: str, email: str, symbol: str, threshold: float) -> tuple[int | str, bool]:
     with closing(conn()) as c, c:
         c.execute("BEGIN IMMEDIATE")
         existing = c.execute(
-            """SELECT id FROM depeg_watches WHERE owner_key_hash=? AND email=? AND symbol=?
+            """SELECT id,public_ref FROM depeg_watches WHERE owner_key_hash=? AND email=? AND symbol=?
                AND max_dev_pct=? AND active=1 ORDER BY id LIMIT 1""",
             (owner_key_hash, email, symbol, threshold),
         ).fetchone()
         if existing:
-            return existing["id"]
-        watch = c.execute(
-            """INSERT INTO depeg_watches(email,symbol,max_dev_pct,created_utc,owner_key_hash)
-               VALUES(?,?,?,datetime('now'),?)""",
-            (email, symbol, threshold, owner_key_hash),
+            return existing["public_ref"] or existing["id"], False
+        reference = secrets.token_hex(16)
+        c.execute(
+            """INSERT INTO depeg_watches(email,symbol,max_dev_pct,created_utc,owner_key_hash,public_ref)
+               VALUES(?,?,?,datetime('now'),?,?)""",
+            (email, symbol, threshold, owner_key_hash, reference),
         )
-        return watch.lastrowid
+        return reference, True
 
 
 def record_depeg_event(c, watch, event_type, observed_at, current=None):
@@ -598,12 +643,12 @@ def record_depeg_event(c, watch, event_type, observed_at, current=None):
     c.execute(
         """INSERT INTO depeg_alerts(email,symbol,price,dev_pct,direction,created_utc,
                                     owner_key_hash,watch_id,assessed_at,event_owner_key_hash,
-                                    event_ref,event_type,threshold_pct)
-           VALUES(?,?,?,?,?,datetime('now'),?,?,?,?,?,?,?)""",
+                                    event_ref,event_type,threshold_pct,source_observed_at)
+           VALUES(?,?,?,?,?,datetime('now'),?,?,?,?,?,?,?,?)""",
         (watch["email"] if opening else None, watch["symbol"], quote.get("price"),
          quote.get("deviation_pct"), quote.get("direction"),
          watch["owner_key_hash"] if opening else None, watch["id"], observed_at,
-         watch["owner_key_hash"], secrets.token_hex(16), event_type, watch["max_dev_pct"]),
+         watch["owner_key_hash"], secrets.token_hex(16), event_type, watch["max_dev_pct"], quote.get("observed_at")),
     )
 
 
@@ -613,6 +658,7 @@ def evaluate_depeg_watches(owner_key_hash: str, email: str | None, live: dict) -
     email_filter = "" if email is None else " AND email=?"
     scope = (owner_key_hash,) if email is None else (owner_key_hash, email)
     triggered_new = []
+    watch_decisions = []
     with closing(conn()) as c, c:
         # Serialize updating the observation and recording its crossing.
         c.execute("BEGIN IMMEDIATE")
@@ -620,10 +666,25 @@ def evaluate_depeg_watches(owner_key_hash: str, email: str | None, live: dict) -
             "SELECT * FROM depeg_watches WHERE owner_key_hash=? AND active=1" + email_filter + " ORDER BY id", scope,
         ).fetchall()
         for watch in watches:
-            # The evaluator stores the canonical UTC microsecond timestamps it produces.
-            if watch["last_assessed_at"] and observed_at <= watch["last_assessed_at"]:
-                continue
             current = prices.get(watch["symbol"])
+            source_observed_at = current["observed_at"] if current is not None else None
+            previous_source = watch["last_source_observed_at"]
+            repeated = previous_source is not None and source_observed_at == previous_source
+            out_of_order = source_observed_at is not None and previous_source is not None and source_observed_at < previous_source
+            if current is None or out_of_order:
+                in_breach = None
+            elif repeated:
+                in_breach = bool(watch["in_breach"])
+            else:
+                in_breach = peg_math.breaches(current.get("price_decimal", current["price"]), watch["max_dev_pct"])
+            newer_check = not watch["last_assessed_at"] or observed_at > watch["last_assessed_at"]
+            applied = newer_check and not out_of_order and (not repeated or bool(watch["coverage_missing"]))
+            state = "unknown" if in_breach is None else "breached" if in_breach else "within_band"
+            watch_decisions.append({"watch_id": watch["public_ref"] or watch["id"], "symbol": watch["symbol"],
+                                    "state": state, "threshold_pct": watch["max_dev_pct"],
+                                    "observation_applied": applied, "source_observed_at": source_observed_at})
+            if not applied:
+                continue
             # This flag tracks the last recorded coverage event. Older code never writes
             # coverage events, so the recorded interval stays open until a valid new observation.
             if current is None:
@@ -632,15 +693,15 @@ def evaluate_depeg_watches(owner_key_hash: str, email: str | None, live: dict) -
                 c.execute("UPDATE depeg_watches SET last_assessed_at=?, coverage_missing=1 WHERE id=?",
                           (observed_at, watch["id"]))
                 continue
-            in_breach = abs(current["deviation_pct"]) >= watch["max_dev_pct"]
             if watch["coverage_missing"]:
                 record_depeg_event(c, watch, "coverage_restored", observed_at, current)
-            c.execute("UPDATE depeg_watches SET last_assessed_at=?, in_breach=?, coverage_missing=0 WHERE id=?",
-                      (observed_at, in_breach, watch["id"]))
+            c.execute("UPDATE depeg_watches SET last_assessed_at=?, last_source_observed_at=?, in_breach=?, coverage_missing=0 WHERE id=?",
+                      (observed_at, source_observed_at, in_breach, watch["id"]))
             if in_breach and not watch["in_breach"]:
                 record_depeg_event(c, watch, "depeg_opened", observed_at, current)
                 triggered_new.append({"symbol": watch["symbol"], "price": current["price"],
-                                      "deviation_pct": current["deviation_pct"], "direction": current["direction"]})
+                                      "deviation_pct": current["deviation_pct"], "direction": current["direction"],
+                                      "watch_id": watch["public_ref"] or watch["id"], "threshold_pct": watch["max_dev_pct"]})
             elif not in_breach and watch["in_breach"]:
                 record_depeg_event(c, watch, "depeg_recovered", observed_at, current)
         history = [dict(record) for record in c.execute(
@@ -648,8 +709,11 @@ def evaluate_depeg_watches(owner_key_hash: str, email: str | None, live: dict) -
             + email_filter + " ORDER BY id DESC LIMIT 25", scope,
         )]
     return {"email": email, "watches_evaluated": len(watches), "triggered_now": triggered_new,
+            "watch_decisions": watch_decisions,
             "history": history, "live": live["stables"], "unhealthy_count": live["unhealthy_count"],
-            "coverage": live["coverage"], "assessed_at": observed_at}
+            "coverage": live["coverage"], "assessed_at": observed_at, "checked_at": live.get("checked_at", observed_at),
+            "snapshot_threshold_pct": float(peg_math.SNAPSHOT_THRESHOLD), "evaluation_mode": "caller_poll",
+            "external_delivery": scheduled_watch.delivery_capability()}
 
 
 DEPEG_EVALUATE_DESCRIPTION = (
@@ -662,7 +726,7 @@ async def depegs_feed(request: Request, email: str | None = None, authpair: tupl
     row, rem = authpair; request.state.ocw_key = row
     email = email.strip().lower() if email is not None else None
     live = await cached("depegs:live", 300, lambda: asyncio.to_thread(depeg_status))
-    result = await asyncio.to_thread(evaluate_depeg_watches, row["key_hash"], email, live)
+    result = await asyncio.to_thread(evaluate_depeg_watches, row["key_hash"], email, current_depeg_sample(live))
     return ok(result)
 
 
@@ -685,11 +749,12 @@ def read_depeg_events(owner_key_hash: str, cursor: str | None, limit: int) -> di
                 raise ValueError("invalid_cursor")
             position = anchor["id"]
         rows = c.execute(
-            """SELECT event_ref,event_type,watch_id,symbol,threshold_pct,price,
-                      dev_pct AS deviation_pct,direction,assessed_at AS observed_at,
-                      strftime('%Y-%m-%dT%H:%M:%SZ', created_utc) AS recorded_at
-               FROM depeg_alerts WHERE event_owner_key_hash=? AND id>?
-               ORDER BY id LIMIT ?""",
+            """SELECT a.event_ref,a.event_type,coalesce(w.public_ref,w.id) AS watch_id,
+                      a.symbol,a.threshold_pct,a.price,a.dev_pct AS deviation_pct,a.direction,
+                      a.source_observed_at AS observed_at,a.assessed_at,
+                      strftime('%Y-%m-%dT%H:%M:%SZ', a.created_utc) AS recorded_at
+               FROM depeg_alerts a LEFT JOIN depeg_watches w ON w.id=a.watch_id AND w.owner_key_hash=a.event_owner_key_hash
+               WHERE a.event_owner_key_hash=? AND a.id>? ORDER BY a.id LIMIT ?""",
             (owner_key_hash, position, limit + 1),
         ).fetchall()
     events = [dict(row) for row in rows[:limit]]
@@ -730,16 +795,18 @@ def docs(): return (STATIC / "ocw_docs.html").read_text()
 
 # ---- MCP streamable-HTTP transport (/mcp and /v1/mcp) ----
 import sys as _sys
-_sys.path.insert(0, "/home/hermes/apps/_shared")
-from mcp_transport import build_mcp_router, _proxy, format_tool_path
+_sys.path.insert(0, str(_RUNTIME))
+from mcp_transport import build_mcp_router, _proxy, email_signup_help, format_tool_path
+from _shared_mirror import monthly_quota
 
 
 _MCP_PORT = 8805
-_MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.6.0', 'Crypto prices, Ethereum gas, and stablecoin watch registration, evaluation, and replay. Owner-scoped watch status and coverage.')
+_MCP_NAME, _MCP_VER, _MCP_DESC = ('onchain-watch', '1.10.3', 'Crypto prices, Ethereum gas, and owner-scoped stablecoin watches with scheduled checks and opt-in email.')
 
-from _shared_mirror import watch_status
 
 _MCP_TOOL_TABLE = [
+    {"name": "ocw_depeg_schedule", "description": scheduled_watch.DESCRIPTION, "method": "POST",
+     "path": "/v1/depegs/watches/schedule", "schema": scheduled_watch.SCHEMA, "body": True},
     {"name": "ocw_depeg_watch_status", "description": watch_status.DESCRIPTION, "method": "POST",
      "path": "/v1/depegs/watches/status", "schema": watch_status.SCHEMA, "body": True},
     {"name": 'ocw_prices', "description": 'Crypto prices + 24h change', "method": 'GET', "path": '/v1/markets/prices?ids={ids}',
@@ -749,7 +816,7 @@ _MCP_TOOL_TABLE = [
     {"name": 'ocw_gas', "description": 'Ethereum gas fees', "method": 'GET', "path": '/v1/onchain/gas',
      "schema": {'type': 'object'}, "body": None},
     {"name": 'ocw_depeg_watch', "description": 'Register a depeg watch', "method": 'POST', "path": '/v1/depegs/watches',
-     "schema": {'type': 'object', 'properties': {'email': {'type': 'string'}, 'symbol': {'type': 'string'}, 'max_deviation_pct': {'type': 'number', 'default': 0.5}}, 'required': ['email', 'symbol']}, "body": {'email': '{email}', 'symbol': '{symbol}', 'max_deviation_pct': '{max_deviation_pct}'}},
+     "schema": {'type': 'object', 'properties': {'email': {'type': 'string'}, 'symbol': {'type': 'string'}, 'max_deviation_pct': {'type': 'number', 'default': peg_math.NEW_WATCH_THRESHOLD}}, 'required': ['email', 'symbol']}, "body": {'email': '{email}', 'symbol': '{symbol}', 'max_deviation_pct': '{max_deviation_pct}'}},
     {"name": "ocw_depeg_evaluate", "description": DEPEG_EVALUATE_DESCRIPTION, "method": "GET",
      "path": "/v1/depegs/feed", "body": None,
      "schema": {"type": "object", "additionalProperties": False, "properties": {
@@ -787,7 +854,8 @@ def _mcp_handler(tool, args, caller_key):
             raise ValueError("Invalid limit")
         path += "?" + urllib.parse.urlencode(filled)
     if tool["body"] is True:
-        payload = filled
+        # Typed REST bodies apply their own defaults and distinguish omitted fields.
+        payload = args
     elif tool["method"] == "POST" and tool["body"]:
         email = filled.get("email")
         symbol = filled.get("symbol")
@@ -797,7 +865,8 @@ def _mcp_handler(tool, args, caller_key):
         if type(threshold) not in (int, float):
             raise ValueError("max_deviation_pct must be a number")
         payload = {"email": email, "symbol": symbol.strip(), "max_deviation_pct": parse_depeg_threshold(threshold)}
-    out = _proxy(f"http://127.0.0.1:{_MCP_PORT}", path, token=caller_key, payload=payload)
+    out = _proxy(f"http://127.0.0.1:{_MCP_PORT}", path, token=caller_key, payload=payload,
+                 capture_errors=tool["name"] == "ocw_depeg_schedule")
     return out.get("data", out) if isinstance(out, dict) else out
 
 
@@ -806,9 +875,18 @@ def _mcp_handler(tool, args, caller_key):
 
 _build_tools = [{"name": t["name"], "description": t["description"], "inputSchema": t["schema"],
                  "caller_bound": True, "handler": (lambda arguments, caller_key, t=t: _mcp_handler(t, arguments, caller_key))} for t in _MCP_TOOL_TABLE]
+_build_tools.append({
+    "name": "ocw_quota_status", "description": monthly_quota.DESCRIPTION, "inputSchema": monthly_quota.SCHEMA,
+    "caller_bound": True,
+    "handler": lambda arguments, caller_key: monthly_quota.receipt(
+        arguments, caller_key, _verified_keys, TIERS,
+    ),
+})
+_MCP_MANIFEST = json.loads((BASE_DIR / "sdks" / "mcp_manifest.json").read_text())
+_KEY_SIGNUP_HELP = email_signup_help(_MCP_MANIFEST["server"]["auth"]["free_key_signup"])
 app.include_router(build_mcp_router(
     _MCP_NAME, _MCP_VER, _MCP_DESC, _MCP_PORT, _build_tools,
-    manifest=json.loads((BASE_DIR / "sdks" / "mcp_manifest.json").read_text()),
+    manifest=_MCP_MANIFEST, signup_help=_KEY_SIGNUP_HELP,
 ))
 
 
@@ -826,7 +904,7 @@ def _registry_auth():
     return Response(content=_REGISTRY_AUTH + "\n", media_type="text/plain")
 # ---- SEO: sitemap.xml + robots.txt (shared module) ----
 import sys as _sse
-_sse.path.insert(0, "/home/hermes/apps/_shared")
+_sse.path.insert(0, str(_RUNTIME))
 from seo import mount_seo_routes as _msr, audit_pages as _audp
 _SEO_INFO = _msr(app, 'onchainwatch')
 
@@ -834,8 +912,32 @@ _SEO_INFO = _msr(app, 'onchainwatch')
 @app.post("/v1/depegs/watches/status", description=watch_status.DESCRIPTION)
 async def depeg_watch_status(request: Request, body: watch_status.Request, authpair: tuple = Depends(auth_dep)):
     row, _ = authpair
-    result = await asyncio.to_thread(watch_status.read, conn, row["key_hash"], body.watch_id, body.event_limit)
+    result = await asyncio.to_thread(watch_status.read, conn, row, body.watch_id, body.event_limit)
     if result is None:
         raise HTTPException(404, detail="Watch not found.")
     request.state.ocw_key = row
+    return ok(result)
+
+
+@app.post("/v1/depegs/watches/schedule", description=scheduled_watch.DESCRIPTION)
+async def depeg_watch_schedule(request: Request, body: scheduled_watch.Request, authorization: str | None = Header(default=None)):
+    opt_out = (body.enabled is False or body.email_alerts is False) and body.enabled is not True and body.email_alerts is not True
+    if opt_out:
+        row = accepted_key(authorization)
+    else:
+        row, _ = await auth_dep(request, authorization)
+    try:
+        result = await asyncio.to_thread(scheduled_watch.operate, conn, row, body, replay=not opt_out)
+    except ValueError as error:
+        code = str(error)
+        if code == "schedule_unsupported":
+            raise HTTPException(422, detail={"error": code, "symbols": ["USDC", "USDT"], "threshold_pct": 0.5,
+                                             "next_action": "use_manual_evaluation_or_register_eligible_watch"}) from None
+        if code == "schedule_unavailable":
+            raise HTTPException(503, detail={"error": code, "next_action": "use_manual_evaluation"}) from None
+        raise HTTPException(400, detail={"error": code}) from None
+    if result is None:
+        raise HTTPException(404, detail="Watch not found.")
+    if not opt_out:
+        request.state.ocw_key = row
     return ok(result)

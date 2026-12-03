@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -15,11 +16,15 @@ with TemporaryDirectory() as startup:
         import main as ocw
 
 
+SAMPLE_START = datetime.now(timezone.utc) - timedelta(minutes=1)
+
+
 def sample(second, price):
-    when = f"2026-11-28T15:00:{second:02d}.000000+00:00"
+    when = (SAMPLE_START + timedelta(seconds=second)).isoformat(timespec="microseconds")
     coverage = {"status": "unavailable" if price is None else "partial"}
     stables = [] if price is None else [{
-        "symbol": "USDC", "price": price, "deviation_pct": round((price - 1) * 100, 3),
+        "symbol": "USDC", "coin_id": "usd-coin", "price": price, "observed_at": when,
+        "deviation_pct": round((price - 1) * 100, 3),
         "direction": "below_peg" if price < 1 else "above_peg" if price > 1 else "at_peg",
     }]
     return {"assessed_at": when, "stables": stables, "unhealthy_count": None, "coverage": coverage}
@@ -33,10 +38,42 @@ class ReplayTests(TestCase):
         database.start()
         self.addCleanup(database.stop)
         ocw.migrate()
+        keys = ocw.VerifiedFreeKeys(ocw.DB_PATH, "ocw_", legacy_adoption_enabled=True)
+        keys.initialize()
+        with closing(ocw.conn()) as db, db:
+            ocw.scheduled_watch.migrate(db)
+        patcher = patch.object(ocw, "_verified_keys", keys)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.watch = ocw.register_depeg_watch("owner-a", "watch@example.invalid", "USDC", 1.0)
 
     def evaluate(self, second, price):
         return ocw.evaluate_depeg_watches("owner-a", None, sample(second, price))
+
+    def test_repeated_provider_timestamp_cannot_flip_a_watch(self):
+        key = ocw.issue_key("free")
+        owner = ocw._h(key)
+        watch = ocw.register_depeg_watch(owner, "price@example.invalid", "USDC", 1.0)
+        observed = sample(1, .98)
+        self.assertEqual(len(ocw.evaluate_depeg_watches(owner, None, observed)["triggered_now"]), 1)
+
+        duplicate = sample(2, 1)
+        duplicate["stables"][0]["observed_at"] = observed["assessed_at"]
+        decision = ocw.evaluate_depeg_watches(owner, None, duplicate)["watch_decisions"][0]
+        self.assertEqual(decision["state"], "breached")
+        self.assertFalse(decision["observation_applied"])
+        self.assertEqual(len(ocw.read_depeg_events(owner, None, 25)["events"]), 1)
+
+        checked = SAMPLE_START + timedelta(seconds=2)
+        receipt = ocw.watch_status.read(ocw.conn, ocw.lookup_key(key), watch, 10, now=checked)
+        self.assertEqual(receipt["latest_manual_evaluation"]["observed_at"], observed["assessed_at"])
+        self.assertEqual(receipt["current_threshold_state"], "breached")
+
+        with closing(ocw.conn()) as db, db:
+            db.execute("UPDATE depeg_watches SET last_source_observed_at=NULL WHERE public_ref=?", (watch,))
+        legacy = ocw.watch_status.read(ocw.conn, ocw.lookup_key(key), watch, 10, now=checked)
+        self.assertEqual(legacy["latest_manual_evaluation"]["coverage"], "source_time_unknown")
+        self.assertEqual(legacy["current_threshold_state"], "unknown")
 
     def test_paged_resume_catchup_and_legacy_history(self):
         for second, price in [(1, .98), (1, 1), (2, .98), (3, None), (4, None),
@@ -51,7 +88,7 @@ class ReplayTests(TestCase):
             "depeg_opened", "coverage_missing", "coverage_restored", "depeg_recovered", "depeg_opened",
         ])
         self.assertEqual(len({x["event_ref"] for x in events}), 5)
-        self.assertEqual([x["observed_at"] for x in events], [sample(t, None)["assessed_at"] for t in (1, 3, 5, 6, 7)])
+        self.assertEqual([x["assessed_at"] for x in events], [sample(t, None)["assessed_at"] for t in (1, 3, 5, 6, 7)])
         self.assertEqual(events[1]["price"], None)
         self.assertEqual(events[1]["deviation_pct"], None)
         self.assertTrue(all(x["recorded_at"].endswith("Z") and x["watch_id"] == self.watch for x in events))
@@ -73,8 +110,8 @@ class ReplayTests(TestCase):
             "depeg_opened", "coverage_missing", "coverage_restored", "depeg_recovered",
             "coverage_missing", "coverage_restored", "depeg_opened",
         ])
-        self.assertEqual(events[2]["observed_at"], events[3]["observed_at"])
-        self.assertEqual(events[5]["observed_at"], events[6]["observed_at"])
+        self.assertEqual(events[2]["assessed_at"], events[3]["assessed_at"])
+        self.assertEqual(events[5]["assessed_at"], events[6]["assessed_at"])
 
     def test_transaction_rolls_back_partial_transition_and_retry_records_both(self):
         self.evaluate(1, .98)
@@ -110,10 +147,11 @@ class ReplayTests(TestCase):
 
     def test_migration_backfills_only_owned_openings_and_is_idempotent(self):
         with closing(ocw.conn()) as c, c:
+            internal_watch = c.execute("SELECT id FROM depeg_watches WHERE public_ref=?", (self.watch,)).fetchone()[0]
             c.execute("""INSERT INTO depeg_alerts(email,symbol,price,dev_pct,direction,created_utc,
                   owner_key_hash,watch_id,assessed_at) VALUES(?,?,?,?,?,?,?,?,?)""",
                       ("watch@example.invalid", "USDC", .98, -2, "below_peg", "2026-11-28 15:00:00",
-                       "owner-a", self.watch, sample(1, None)["assessed_at"]))
+                       "owner-a", internal_watch, sample(1, None)["assessed_at"]))
             c.execute("INSERT INTO depeg_alerts(email,symbol) VALUES(?,?)", ("watch@example.invalid", "USDC"))
         ocw.migrate()
         first = ocw.read_depeg_events("owner-a", None, 25)
@@ -163,7 +201,7 @@ class ReplayTests(TestCase):
         url = urlsplit(args[1])
         self.assertEqual(url.path, "/v1/depegs/events")
         self.assertEqual(parse_qs(url.query), {"cursor": [cursor], "limit": ["25"]})
-        self.assertEqual(kwargs, {"token": "caller", "payload": None})
+        self.assertEqual(kwargs, {"token": "caller", "payload": None, "capture_errors": False})
         for invalid in ({"limit": True}, {"limit": 0}, {"limit": 101}, {"owner": "other"}):
             with self.assertRaises(ValueError):
                 ocw._mcp_handler(tool, invalid, "caller")
@@ -173,12 +211,12 @@ class ReplayTests(TestCase):
         with patch.object(ocw, "_proxy", return_value={"data": {"watches_evaluated": 1}}) as proxy:
             result = ocw._mcp_handler(tool, {}, "caller")
             self.assertEqual(result, {"watches_evaluated": 1})
-            proxy.assert_called_once_with("http://127.0.0.1:8805", "/v1/depegs/feed", token="caller", payload=None)
+            proxy.assert_called_once_with("http://127.0.0.1:8805", "/v1/depegs/feed", token="caller", payload=None, capture_errors=False)
             proxy.reset_mock()
             email = "qa+lane&tag@example.invalid"
             ocw._mcp_handler(tool, {"email": email}, "caller")
             self.assertEqual(parse_qs(urlsplit(proxy.call_args.args[1]).query), {"email": [email]})
-            self.assertEqual(proxy.call_args.kwargs, {"token": "caller", "payload": None})
+            self.assertEqual(proxy.call_args.kwargs, {"token": "caller", "payload": None, "capture_errors": False})
             proxy.reset_mock()
             for invalid in ({"email": None}, {"email": True}, {"email": " "}, {"owner": "other"}):
                 with self.assertRaises(ValueError):
@@ -193,7 +231,7 @@ class ReplayTests(TestCase):
         ocw.register_depeg_watch(ocw._h(owner), "unselected@example.invalid", "USDC", 1.0)
         observed = sample(1, .98)
         with TestClient(ocw.app) as client:
-            def loopback(base, path, token, payload=None):
+            def loopback(base, path, token, payload=None, *, capture_errors=False):
                 header = {"Authorization": f"Bearer {token}"}
                 if payload is None:
                     response = client.get(path, headers=header)

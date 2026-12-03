@@ -1,6 +1,6 @@
 {
   "name": "onchain-watch",
-  "description": "Crypto prices, Ethereum gas, and stablecoin watch registration, evaluation, and replay. Owner-scoped watch status and coverage.",
+  "description": "Crypto prices, Ethereum gas, and owner-scoped stablecoin watches with scheduled checks and opt-in email.",
   "server": {
     "transport": "streamable-http",
     "base_url": "https://digital-asset-mart.org",
@@ -13,16 +13,110 @@
   },
   "tools": [
     {
+      "name": "ocw_depeg_schedule",
+      "description": "Configure or replay an owned 0.5% USDC or USDT scheduled watch, or read one event's current email status.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "watch_id": {
+            "anyOf": [
+              {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[a-f0-9]{32}$",
+                "type": "string"
+              }
+            ],
+            "title": "Watch Id"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Enabled"
+          },
+          "email_alerts": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Email Alerts"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cursor"
+          },
+          "event_ref": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Read one scheduled event by reference. Send only watch_id and event_ref.",
+            "title": "Event Ref"
+          },
+          "limit": {
+            "default": 10,
+            "maximum": 25,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "watch_id"
+        ],
+        "title": "Request",
+        "type": "object"
+      }
+    },
+    {
       "name": "ocw_depeg_watch_status",
       "description": "Read one owned depeg watch, its stored coverage and recent transition references.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "watch_id": {
-            "maximum": 9223372036854775807,
-            "minimum": 1,
-            "title": "Watch Id",
-            "type": "integer"
+            "anyOf": [
+              {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[a-f0-9]{32}$",
+                "type": "string"
+              }
+            ],
+            "title": "Watch Id"
           },
           "event_limit": {
             "default": 10,
@@ -122,6 +216,15 @@
             "default": 25
           }
         }
+      }
+    },
+    {
+      "name": "ocw_quota_status",
+      "description": "Read this key's monthly limit, remaining calls, and next UTC reset. Free to call even at zero balance.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
       }
     }
   ],

@@ -21,17 +21,137 @@ footer{border-top:1px solid #ead8c5;margin-top:48px;padding:18px 0;color:#7a6b54
 <header><b>OnChain Watch API Reference</b><a href="/">← home</a></header>
 <main>
 <h1>Get a free key</h1>
-<p>Scout: 50 calls/mo, 5 symbols per request. No card.</p>
-<input id="ks-email" type="email" aria-label="Email address" placeholder="you@example.com">
-<button onclick="getKey()">Get my key</button>
-<pre id="ks-result" style="display:none"></pre>
+<style>
+#verified-key-start button,#verified-key-confirm button{background:#16474a;color:#fff;border:0;border-radius:6px;padding:10px 14px;cursor:pointer}
+#verified-key-start input:not([type=checkbox]),#verified-key-confirm input{box-sizing:border-box;width:min(100%,26rem)}
+#verified-key-start input[type=checkbox]{width:auto}
+#verified-key-result{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<section aria-label="Verified free key signup">
+<p>We’ll email you a one-time code to issue or replace a free API key.</p>
+<p>Look for the code from <code>access@verify.market-insight-global.com</code> (Open Agent Utilities). If you already have a working key, you can keep using it until you confirm a replacement.</p>
+<p>The free allowance is per verified email address on this product. Plus-tagged addresses are treated as distinct addresses.</p>
+<form id="verified-key-start">
+  <p><label for="verified-key-email">Email address</label><br>
+    <input id="verified-key-email" type="email" required autocomplete="email" maxlength="254"></p>
+  <details>
+    <summary>Recover an older key</summary>
+    <p>Enter your old key to keep its quota and saved data. If this email has only been used for an older, unverified key, you can start a separate account.</p>
+    <p><label for="verified-key-legacy">Existing API key</label><br>
+      <input id="verified-key-legacy" type="password" maxlength="128" autocomplete="off"></p>
+    <p><label><input id="verified-key-fresh" type="checkbox"> Start a separate account</label></p>
+  </details>
+  <p><button type="submit">Email a code</button></p>
+</form>
+<form id="verified-key-confirm" hidden>
+  <p><label for="verified-key-code">Verification code</label><br>
+    <input id="verified-key-code" type="text" required maxlength="32" autocomplete="one-time-code" spellcheck="false"></p>
+  <p><button type="submit">Verify and get key</button> <button id="verified-key-restart" type="button">Start over</button></p>
+</form>
+<p id="verified-key-message" role="status" aria-live="polite"></p>
+<pre id="verified-key-result" hidden tabindex="0" aria-label="Your new API key"></pre>
+<details>
+  <summary>Request a key from an agent or script</summary>
+  <p>POST a JSON object with <code>email</code> to <code>/keys/self-serve</code>. With the returned
+    <code>data.challenge_id</code> and the code from your mailbox, POST <code>challenge_id</code> and
+    <code>code</code> to <code>/keys/self-serve/confirm</code>. Save <code>data.api_key</code>
+    and use it in the <code>Authorization: Bearer</code> header. Verified recovery replaces the
+    previous verified key and keeps its remaining quota.</p>
+</details>
+</section>
 <script>
-async function getKey(){const b=document.getElementById('ks-email').nextElementSibling;b.disabled=true;b.textContent='…';
-const email=document.getElementById('ks-email').value;
-const r=await fetch('/keys/self-serve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email})});
-const j=await r.json();const out=document.getElementById('ks-result');out.style.display='block';
-out.textContent=j.ok?('Your key:\n'+j.data.api_key):('Err: '+(j.detail?.message||j.detail?.error));
-b.disabled=false;b.textContent='Get my key';}
+(() => {
+  const start = document.getElementById("verified-key-start");
+  const confirm = document.getElementById("verified-key-confirm");
+  const email = document.getElementById("verified-key-email");
+  const legacy = document.getElementById("verified-key-legacy");
+  const fresh = document.getElementById("verified-key-fresh");
+  const code = document.getElementById("verified-key-code");
+  const message = document.getElementById("verified-key-message");
+  const result = document.getElementById("verified-key-result");
+  let challenge;
+  const errors = {
+    invalid_email: "Enter a valid email address.",
+    verification_rate_limited: "Please wait before requesting another code.",
+    verification_daily_limit: "Today’s verification email limit has been reached. Try again after midnight UTC.",
+    verification_invalid: "The code is invalid, expired or already used.",
+    key_recovery_unavailable: "This account or key could not be recovered.",
+    verified_account_already_exists: "This email already has a verified key. Start over without the separate-account option to replace it.",
+    legacy_recovery_choice_required: "To keep your older key’s quota and data, start over and provide it. You can also choose to start a separate account.",
+    invalid_recovery_choice: "Provide an existing key or choose to start a separate account."
+  };
+  async function post(url, body) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    const output = await response.json();
+    if (!response.ok) {
+      const wait = output.detail?.retry_after_seconds;
+      if (response.status === 429 && Number.isSafeInteger(wait) && wait > 0) {
+        const minutes = Math.ceil(wait / 60);
+        throw new Error(`Try again in about ${minutes} minute${minutes === 1 ? "" : "s"}.`);
+      }
+      throw new Error(errors[output.detail?.error] || "Verification is temporarily unavailable.");
+    }
+    return output.data;
+  }
+  function reset() {
+    challenge = undefined;
+    code.value = "";
+    result.textContent = "";
+    result.hidden = true;
+    message.textContent = "";
+    confirm.hidden = true;
+    start.hidden = false;
+    email.focus();
+  }
+  document.getElementById("verified-key-restart").addEventListener("click", reset);
+  start.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.submitter;
+    button.disabled = true;
+    message.textContent = "Requesting a verification code…";
+    result.textContent = "";
+    result.hidden = true;
+    try {
+      const body = {email: email.value.trim()};
+      if (legacy.value) body.legacy_key = legacy.value.trim();
+      if (fresh.checked) body.start_fresh = true;
+      challenge = (await post("/keys/self-serve", body)).challenge_id;
+      legacy.value = "";
+      start.hidden = true;
+      confirm.hidden = false;
+      message.textContent = "Check your inbox and enter the code within 15 minutes.";
+      code.focus();
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+  confirm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.submitter;
+    button.disabled = true;
+    message.textContent = "Verifying your code…";
+    try {
+      const data = await post("/keys/self-serve/confirm", {challenge_id: challenge, code: code.value.trim()});
+      challenge = undefined;
+      code.value = "";
+      confirm.hidden = true;
+      message.textContent = "Copy your new API key now and save it somewhere secure.";
+      result.textContent = data.api_key;
+      result.hidden = false;
+      result.focus();
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+})();
 </script>
 <h2>Endpoints</h2>
 <p><span class="method">GET</span> <b>/v1/markets/prices?ids=bitcoin,ethereum</b> — Real-time prices + 24h change + market cap.</p>
@@ -44,22 +164,31 @@ b.disabled=false;b.textContent='Get my key';}
 <p><span class="method">GET</span> <b>/v1/watches/check?email=…</b> — Check your key’s price watches for this email.</p>
 <p><span class="method">POST</span> <b>/v1/depegs/watches</b> — Register a stablecoin watch using <code>{"email":"…","symbol":"USDC","max_deviation_pct":0.5}</code>. The watch belongs to the bearer key used to create it. Retrying the same registration returns its existing watch ID.</p>
 <p id="depeg-feed"><span class="method">GET</span> <b>/v1/depegs/feed</b> — Evaluate your key’s depeg watches. Pass <code>?email=…</code> to filter the result. A new alert is recorded when a watch first meets its threshold or meets it again after an observed recovery. Polling again during the same breach does not create another alert. Missing prices are shown in coverage and leave the last known watch state in place.</p>
-<p>Re-register watches created before key ownership was introduced. Legacy email-only watches and alerts cannot be retrieved by email. When switching to a new key, register its watches again.</p>
+<p>Re-register watches created before key ownership was introduced. Legacy email-only watches and alerts cannot be retrieved by email. A replacement key for the same verified account keeps its watches. A separate account starts with its own watches.</p>
 
 <section id="depeg-workflow" tabindex="-1">
+<p>The public snapshot uses a 1% deviation boundary. New watches default to 0.5% across REST and MCP. A watch breaches at or beyond its saved threshold. Missing prices leave coverage unknown. Run evaluation from your client and read stored events in replay. Email is available on explicitly enabled scheduled watches.</p>
+<p>Keep the opaque <code>watch_id</code> returned for a new watch. Existing numeric IDs still resolve for their owner.</p>
 <h2>Evaluate stablecoin watches over MCP</h2>
+<p>Watch registration reports <code>created</code> or <code>existing</code> with the same ID on repeat requests. The submitted email filters your watches. Scheduled delivery uses your verified account mailbox. Scheduling supports USDC and USDT at 0.5% and reports a typed result when a watch is ineligible or scheduling is unavailable.</p>
+<p>Snapshot <code>healthy</code> uses the 1% snapshot band. A tighter watch can breach while the snapshot is still within its own band. <code>watch_decisions</code> reports the saved band and the sampled decision for each watch. <code>triggered_now</code> lists newly recorded breach transitions.</p>
+
 <ol>
 <li>Register a watch with <code>ocw_depeg_watch</code>. Send <code>email</code>, <code>symbol</code>, and optionally <code>max_deviation_pct</code>.</li>
+<li>For a 0.5% USDC or USDT watch, call <code>ocw_depeg_schedule</code> (POST <code>/v1/depegs/watches/schedule</code>) with <code>watch_id</code> and <code>enabled: true</code>. Checks run every 15 minutes. Add <code>email_alerts: true</code> to send threshold changes to your verified account email. The first covered result establishes the starting state. Send <code>enabled: false</code> to pause the schedule and email.</li>
+<li>Use <code>ocw_depeg_watch_status</code> (POST <code>/v1/depegs/watches/status</code>) to read the latest scheduled check without evaluating manually. The receipt gives its observation time, coverage and current threshold state. Stale or missing scheduled data gives an unknown state. <code>latest_manual_evaluation</code> keeps the last manual observation separate.</li>
+<li>To replay scheduled events, send <code>watch_id</code> to <code>ocw_depeg_schedule</code>. Pass <code>next_cursor</code> back as <code>cursor</code> to continue. To refresh one event’s email status after advancing the cursor, send only <code>watch_id</code> and <code>event_ref</code>. The receipt includes delivery attempts and the deadline for sending an unsent alert.</li>
+<li>Email opt-in sends no confirmation. The first covered result and subsequent checks that stay in band send no alert. Later observed openings and recoveries can send alerts. <code>queued</code> means the provider accepted the message. Delivery shares a daily service limit of ten attempts, and unsent alerts expire after one hour.</li>
 <li>Call <code>ocw_depeg_evaluate</code> with the same key. Send <code>{}</code> to evaluate all active watches on the key, or supply an <code>email</code> to filter them.</li>
 <li>Read the recorded events with <a href="#depeg-events"><code>ocw_depeg_events</code></a>. Save the cursor to resume later.</li>
 </ol>
-<p>Evaluation can record breach, recovery, and quote-coverage transitions. It uses the existing five-minute quote cache. <code>assessed_at</code> is the time of the quote sample used. Repeating the same sample leaves the event history unchanged. Evaluation runs when called.</p>
+<p>Manual evaluation can record breach, recovery and quote-coverage transitions. Each price includes its provider <code>observed_at</code>. The receipt also gives the provider check time in <code>checked_at</code>. A price whose timestamp is missing, invalid or more than 30 minutes old is excluded. Repeated provider observations leave the breach history unchanged. Manual evaluation runs when called and sends no email.</p>
 </section>
 
 <section id="depeg-events" tabindex="-1">
 <h2>Replay stablecoin watch events</h2>
 <p>Call <code>ocw_depeg_events</code> over MCP, or send an authenticated <code>GET /v1/depegs/events</code>. Start without a cursor and save <code>next_cursor</code> after processing each page. Pass it as <code>cursor</code> on your next call. Use <code>has_more</code> to drain additional pages. The default limit is 25 and the maximum is 100. A caught-up read keeps the cursor you supplied.</p>
-<p>Each event includes its reference, watch ID, symbol, threshold, observation time and recording time, plus price and deviation when observed. The event types are <code>depeg_opened</code>, <code>depeg_recovered</code>, <code>coverage_missing</code>, and <code>coverage_restored</code>. When the same quote restores coverage and changes breach state, replay lists the restoration first.</p>
+<p>Each event includes its reference, watch ID, symbol, threshold, evaluation time and recording time, plus price and deviation when observed. The event types are <code>depeg_opened</code>, <code>depeg_recovered</code>, <code>coverage_missing</code>, and <code>coverage_restored</code>. When the same quote restores coverage and changes breach state, replay lists the restoration first.</p>
 <p>Replay reads saved events for your bearer key. Use <code>ocw_depeg_evaluate</code> or the <a href="#depeg-feed">REST watch feed</a> to evaluate watches. Existing key-owned alerts appear as openings and may lack a threshold or observation time. Recovery and coverage history starts when the current evaluator records it. Use the same key with the saved cursor.</p>
 </section>
 
@@ -69,8 +198,13 @@ b.disabled=false;b.textContent='Get my key';}
 <table><tr><th>Tier</th><th>Calls/mo</th><th>Symbols/req</th></tr>
 <tr><td>Scout</td><td>50</td><td>5</td></tr>
 <tr><td>Trader</td><td>1,000</td><td>12</td></tr>
-<tr><td>Desk</td><td>5,000</td><td>50+</td></tr></table>
+<tr><td>Desk</td><td>5,000</td><td>50</td></tr></table>
+<section id="client-key-setup"><h2>Set up an agent key</h2>
+<p>Official MCP Registry record: <a href="https://registry.modelcontextprotocol.io/v0.1/servers/org.digital-asset-mart%2Fonchain-watch/versions/latest"><code>org.digital-asset-mart/onchain-watch</code></a>.</p>
+<p id="monthly-quota">Call <code>ocw_quota_status</code> over MCP with <code>{}</code> to read your monthly limit, remaining calls, and next reset at midnight UTC on the first day of the month. The tool uses zero calls and works with an active key even when your balance is zero.</p>
+<p>Request a mailbox code at <code>POST /keys/self-serve</code> and send the challenge ID and code to <code>POST /keys/self-serve/confirm</code>. Save the raw key in your client under <code>ONCHAINWATCH_API_KEY</code>. The HTTP request sends <code>Authorization: Bearer &lt;key&gt;</code>.</p>
+<p>The free plan has 50 metered calls per verified email address on this product each calendar month, resetting at midnight UTC. Confirming a replacement for the same verified free account retains its used quota and retires the previous key. Stablecoin watch registration, polling and replay use the same owner key. Use the new opaque watch reference, or retain your existing numeric ID.</p></section>
 </main>
 
-<footer>OnChain Watch · Open Agents · support@digital-asset-mart.org<br>Not financial advice.</footer>
+<footer>OnChain Watch · Open Agents · support@market-insight-global.com<br>Not financial advice.</footer>
 </body></html>
