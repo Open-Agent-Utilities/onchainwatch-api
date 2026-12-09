@@ -778,8 +778,9 @@ async def depegs_events(
     return ok(page)
 
 
-@app.get("/bundle", response_class=HTMLResponse, include_in_schema=False)
-def bundle_page(): return (STATIC / "bundle.html").read_text()
+@app.api_route("/bundle", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
+def bundle_page():
+    return HTMLResponse((STATIC / "bundle.html").read_text(), headers={"X-Robots-Tag": "noindex"})
 
 
 # ---- landing pages --------------------------------------------------------
