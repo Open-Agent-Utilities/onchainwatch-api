@@ -11,11 +11,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.openapi.docs import get_redoc_html
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, HTMLResponse, JSONResponse, RedirectResponse, PlainTextResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-app = FastAPI(title="OnChain Watch API", version="1.0.0", docs_url=None)
+app = FastAPI(title="OnChain Watch API", version="1.0.0", docs_url=None, redoc_url=None)
+
+
+async def redoc_html(request: Request) -> HTMLResponse:
+    root_path = request.scope.get("root_path", "").rstrip("/")
+    page = get_redoc_html(openapi_url=f"{root_path}{app.openapi_url}", title=f"{app.title} - ReDoc")
+    beacon = b'''<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "7665b940240d4d0dae7bf84b2adc0bd1"}'></script>'''
+    return HTMLResponse(page.body.replace(b"</head>", beacon + b"\n</head>", 1))
+
+
+app.add_route("/redoc", redoc_html, include_in_schema=False)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET","POST"], allow_headers=["*"])
 
 
